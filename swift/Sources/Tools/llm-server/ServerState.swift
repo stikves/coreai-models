@@ -123,6 +123,9 @@ final class ServerState: @unchecked Sendable {
     let stats = ServerStats()
     let queue: RequestQueue
     let toolCallDetection: ToolCallDetection?
+    /// The tool-call open marker's token ID, banned for `tool_choice` "none"; nil when the model has no
+    /// single-token marker.
+    let toolCallOpenMarkerTokenId: Int32?
     let thinkingFormat: ThinkTagParser.Format
     /// Stable identifier for the backend configuration, echoed on responses as
     /// `system_fingerprint`. Reproducible outputs (same `seed` + prompt) are only
@@ -177,7 +180,9 @@ final class ServerState: @unchecked Sendable {
         self.tokenizer = tokenizer
         self.config = config
         self.queue = RequestQueue(maxDepth: config.maxQueueDepth)
-        self.toolCallDetection = detectToolCallFormat(using: tokenizer)
+        let toolCallDetection = detectToolCallFormat(using: tokenizer)
+        self.toolCallDetection = toolCallDetection
+        self.toolCallOpenMarkerTokenId = toolCallDetection?.openMarkerTokenId(in: tokenizer)
         self.thinkingFormat = detectThinkingFormat(using: tokenizer)
         self.systemFingerprint = Self.makeSystemFingerprint(
             config: config, engine: engine, batchSize: batchServing?.scheduler.maxConcurrent ?? 1)
@@ -226,7 +231,7 @@ final class ServerState: @unchecked Sendable {
     /// request is done:
     ///
     /// ```swift
-    /// let lane = BatchServingRouter.lane(hasResponseSchema: schema != nil, hasImages: hasImages)
+    /// let lane = BatchServingRouter.lane(hasResponseSchema: outputSchema != nil, hasImages: hasImages)
     /// let access = try await state.acquireAccess(lane: lane)
     /// defer { access.release() }
     /// let engine = state.engineForRequest(lane: lane)

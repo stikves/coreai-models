@@ -222,4 +222,22 @@ struct ReplayTypesTests {
         #expect(choice.message.reasoningContent == nil)
         #expect(choice.message.toolCalls == nil)
     }
+
+    @Test("A result encodes to one exact, sorted-key line")
+    func resultGolden() throws {
+        let choice = ChatCompletionResponse.Choice(
+            index: 0,
+            message: ChatCompletionResponse.ResponseMessage(role: "assistant", content: "hi"),
+            finishReason: "stop")
+        let result = ReplayResult(
+            id: "g1", session: "S", t: 1,
+            choices: [choice], systemFingerprint: "fp_g",
+            promptTokens: 3, completionTokens: 2, prefixReuseTokens: 0,
+            ttftMs: 1.5, totalMs: 4.0, decodeTps: 50.0)
+        let golden =
+            #"{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"hi","role":"assistant"}}],"#
+            + #""completion_tokens":2,"decode_tps":50,"id":"g1","prefix_reuse_tokens":0,"prompt_tokens":3,"#
+            + #""session":"S","streamed":false,"system_fingerprint":"fp_g","t":1,"total_ms":4,"ttft_ms":1.5}"#
+        #expect(try ReplayIO.encodeResult(result) == golden)
+    }
 }

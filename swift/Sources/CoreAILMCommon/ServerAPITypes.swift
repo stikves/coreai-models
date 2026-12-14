@@ -38,9 +38,12 @@ public struct ChatCompletionRequest: Decodable, Sendable {
     /// Return the prompt's token IDs and each choice's generated token IDs (vLLM's field). Off by
     /// default, and then the response has neither and generation records nothing.
     public let returnTokenIds: Bool?
+    /// Streaming options. Only allowed with `stream: true`.
+    public let streamOptions: StreamOptions?
 
     enum CodingKeys: String, CodingKey {
         case model, messages, temperature, stream, stop, tools, raw, seed
+        case streamOptions = "stream_options"
         case maxTokens = "max_tokens"
         case maxCompletionTokens = "max_completion_tokens"
         case topP = "top_p"
@@ -76,6 +79,7 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         raw = try container.decodeIfPresent(Bool.self, forKey: .raw)
         reasoningEffort = try container.decodeIfPresent(String.self, forKey: .reasoningEffort)
         returnTokenIds = try container.decodeIfPresent(Bool.self, forKey: .returnTokenIds)
+        streamOptions = try container.decodeIfPresent(StreamOptions.self, forKey: .streamOptions)
 
         if let arr = try? container.decode([String].self, forKey: .stop) {
             stop = arr
@@ -89,6 +93,18 @@ public struct ChatCompletionRequest: Decodable, Sendable {
     /// Whether any message has an `image_url` content part.
     public var hasImageInput: Bool {
         messages.contains { !$0.content.imageDataURLs.isEmpty }
+    }
+}
+
+// MARK: - Stream Options
+
+/// Streaming options, OpenAI-compatible. Only allowed with `stream: true`.
+public struct StreamOptions: Decodable, Sendable, Equatable {
+    /// Send a last chunk, before `[DONE]`, with no choices and the request's usage.
+    public let includeUsage: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case includeUsage = "include_usage"
     }
 }
 
@@ -400,6 +416,12 @@ public struct ChatCompletionResponse: Encodable, Sendable {
             self.completionTokens = completionTokens
             self.totalTokens = totalTokens
         }
+        /// Usage with `totalTokens` the sum of the two.
+        public init(promptTokens: Int, completionTokens: Int) {
+            self.init(
+                promptTokens: promptTokens, completionTokens: completionTokens,
+                totalTokens: promptTokens + completionTokens)
+        }
         enum CodingKeys: String, CodingKey {
             case promptTokens = "prompt_tokens"
             case completionTokens = "completion_tokens"
@@ -419,12 +441,16 @@ public struct ChatCompletionChunk: Encodable, Sendable {
     public let systemFingerprint: String?
     /// The prompt's token IDs, on the first chunk of a request with `return_token_ids`.
     public let promptTokenIds: [Int32]?
+    /// The request's usage, on the last chunk of a stream with `stream_options.include_usage`; left out
+    /// otherwise.
+    public let usage: ChatCompletionResponse.Usage?
 
     public init(
         id: String, object: String = "chat.completion.chunk",
         created: Int = Int(Date().timeIntervalSince1970),
         model: String, choices: [ChunkChoice],
-        systemFingerprint: String? = nil, promptTokenIds: [Int32]? = nil
+        systemFingerprint: String? = nil, promptTokenIds: [Int32]? = nil,
+        usage: ChatCompletionResponse.Usage? = nil
     ) {
         self.id = id
         self.object = object
@@ -433,12 +459,14 @@ public struct ChatCompletionChunk: Encodable, Sendable {
         self.choices = choices
         self.systemFingerprint = systemFingerprint
         self.promptTokenIds = promptTokenIds
+        self.usage = usage
     }
 
     enum CodingKeys: String, CodingKey {
         case id, object, created, model, choices
         case systemFingerprint = "system_fingerprint"
         case promptTokenIds = "prompt_token_ids"
+        case usage
     }
 
     public struct ChunkChoice: Encodable, Sendable {
@@ -615,12 +643,26 @@ extension ToolChoice: Codable {
             case "auto": self = .auto
             case "none": self = .none
             case "required": self = .required
-            default: self = .auto
+            default:
+                throw DecodingError.dataCorruptedError(
+                    in: container,
+                    debugDescription:
+                        #"tool_choice must be "none", "auto", "required" or {"type": "function", "function": {"name": ...}}, got ""#
+                        + str + #"""#)
             }
-        } else {
-            let obj = try container.decode(ToolChoiceObject.self)
-            self = .function(name: obj.function.name)
+            return
         }
+        let obj = try container.decode(ToolChoiceObjectInput.self)
+        // `type` defaults to "function": it is the only kind, and some clients omit it.
+        let type = obj.type ?? "function"
+        guard type == "function", let function = obj.function else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription:
+                    #"tool_choice type ""# + type
+                    + #"" is not supported; use {"type": "function", "function": {"name": ...}}"#)
+        }
+        self = .function(name: function.name)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -645,6 +687,11 @@ extension ToolChoice: Codable {
 
     private struct ToolChoiceFunctionName: Codable {
         let name: String
+    }
+
+    private struct ToolChoiceObjectInput: Decodable {
+        let type: String?
+        let function: ToolChoiceFunctionName?
     }
 }
 

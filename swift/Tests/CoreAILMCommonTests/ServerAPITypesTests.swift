@@ -323,4 +323,38 @@ struct ServerAPITypesTests {
         #expect(ready.cache.usedTokens == 0)
         #expect(ready.toolCalling == true)
     }
+
+    @Test("stream_options decodes include_usage, and refuses a value that is not an object")
+    func streamOptionsDecode() throws {
+        let on = try JSONDecoder().decode(
+            ChatCompletionRequest.self,
+            from: Data(#"{"messages":[],"stream":true,"stream_options":{"include_usage":true}}"#.utf8))
+        #expect(on.streamOptions?.includeUsage == true)
+        let absent = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(#"{"messages":[]}"#.utf8))
+        #expect(absent.streamOptions == nil)
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(
+                ChatCompletionRequest.self, from: Data(#"{"messages":[],"stream_options":true}"#.utf8))
+        }
+    }
+
+    @Test("A usage chunk encodes empty choices and the usage; other chunks leave usage out")
+    func usageChunkEncodes() throws {
+        let chunk = ChatCompletionChunk(
+            id: "c", created: 1, model: "m", choices: [], systemFingerprint: "fp_x",
+            usage: ChatCompletionResponse.Usage(promptTokens: 7, completionTokens: 5))
+        let obj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(chunk)) as! [String: Any]
+        #expect((obj["choices"] as? [Any])?.isEmpty == true)
+        #expect(obj["usage"] as? [String: Int] == ["prompt_tokens": 7, "completion_tokens": 5, "total_tokens": 12])
+        #expect(obj["system_fingerprint"] as? String == "fp_x")
+
+        let plain = ChatCompletionChunk(id: "c", created: 1, model: "m", choices: [])
+        let plainObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(plain)) as! [String: Any]
+        #expect(plainObj["usage"] == nil)
+    }
+
+    @Test("Usage's total is the sum of its counts")
+    func usageTotal() {
+        #expect(ChatCompletionResponse.Usage(promptTokens: 7, completionTokens: 5).totalTokens == 12)
+    }
 }
