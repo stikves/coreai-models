@@ -578,6 +578,12 @@ class BaseForCausalLM(torch.nn.Module):
             }
         }
         if self.use_attention_mask:
+            if "attn_mask" not in inspect.signature(self.forward).parameters:
+                raise ValueError(
+                    f"{type(self).__name__} does not support --attention-mask batched: its "
+                    "forward takes no attn_mask. Only models whose forward accepts attn_mask "
+                    "can export a batched graph."
+                )
             # Additive mask broadcast over heads onto the per-row score matrix
             # [B, heads, query_len, key_len]. The key length is the fetched cache
             # prefix, which equals the position_ids length (query_len + offset).

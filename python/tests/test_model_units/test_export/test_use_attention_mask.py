@@ -15,9 +15,13 @@ Flag plumbing only -- nothing here downloads weights or runs an export.
 from __future__ import annotations
 
 import pytest
+import torch
+from transformers.models.mistral.modeling_mistral import MistralConfig
 
 from coreai_models.export.pipeline import AttentionMaskMode, ExportConfig
 from coreai_models.llm.export import _resolve_export_config, build_parser
+from coreai_models.models.base import TraceSpec
+from coreai_models.models.macos.mistral import MistralForCausalLM
 
 
 def test_mode_values() -> None:
@@ -110,3 +114,26 @@ def test_cli_resolves_dynamic_batch_size_onto_config() -> None:
         ["qwen3-0.6b", "--dynamic-batch-size", "8", "--attention-mask", "batched"]
     )
     assert _resolve_export_config(args).dynamic_max_batch_size == 8
+
+
+def test_batched_reference_inputs_reject_forward_without_attn_mask() -> None:
+    """A batched export of a class whose forward takes no attn_mask fails with a named error.
+
+    Without this guard the mask would be declared but not bound: the export dies later with a
+    positional-binding error that does not name the model.
+    """
+    config = MistralConfig(
+        hidden_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        intermediate_size=128,
+        vocab_size=100,
+        max_position_embeddings=32,
+    )
+    model = MistralForCausalLM(config, model_device="cpu", use_attention_mask=True)
+    spec = TraceSpec(max_context_length=32, cache_seq_len=16, query_len=4, offset=4, batch_size=2)
+    with pytest.raises(
+        ValueError, match="MistralForCausalLM does not support --attention-mask batched"
+    ):
+        model.build_reference_inputs(config, torch.float32, spec)
