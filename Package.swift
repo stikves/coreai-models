@@ -416,8 +416,15 @@ let package = Package(
                 "CoreAILMCommon",
                 "TestUtilities",
                 .product(name: "Transformers", package: "swift-transformers"),
+                .product(name: "Jinja", package: "swift-jinja"),
             ],
-            path: "swift/Tests/LLMServerTests"
+            path: "swift/Tests/LLMServerTests",
+            resources: [
+                .copy("Resources/pi_request.json"),
+                .copy("Resources/pi_tools_tojson.txt"),
+                .copy("Resources/smollm3_chat_template.jinja"),
+                .copy("Resources/smollm3_pi_prompt.txt"),
+            ]
         ),
         .testTarget(
             name: "GuidedGenerationTests",

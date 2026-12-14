@@ -27,10 +27,10 @@ enum JSONSourceText {
     ///
     /// `json` is a UTF-8 document that `JSONDecoder` has accepted, as it is when read from a decoder's
     /// `userInfo`; this follows the document only as far as the path needs and does not validate it.
-    /// A key in `path` matches an object member by its unescaped name; every coding path that reaches
-    /// here is made of object keys. Nil when a key on the path appears more than once in its object,
-    /// since the value and the text could then come from different members, and when the document
-    /// nests deeper than `JSONDecoder` reads.
+    /// A key in `path` matches an object member by its unescaped name; a key with an `intValue` (an
+    /// array's index in a coding path) selects an element of an array. Nil when a key on the path
+    /// appears more than once in its object, since the value and the text could then come from
+    /// different members, and when the document nests deeper than `JSONDecoder` reads.
     static func text(at path: [any CodingKey], in json: Data) -> String? {
         var bytes = [UInt8](json)
         if bytes.starts(with: [0xEF, 0xBB, 0xBF]) { bytes.removeFirst(3) }
@@ -73,6 +73,33 @@ enum JSONSourceText {
             }
             guard depth < JSONSourceText.maxDepth, index < bytes.count else { return nil }
             if at("{") { return findMember(key.stringValue, rest: path.dropFirst(), depth: depth + 1) }
+            if at("["), let position = key.intValue {
+                return findElement(position, rest: path.dropFirst(), depth: depth + 1)
+            }
+            return nil
+        }
+
+        /// The range of the value at `rest` below element `position` of the array starting at `index`.
+        private mutating func findElement(
+            _ position: Int, rest: ArraySlice<any CodingKey>, depth: Int
+        ) -> Range<Int>? {
+            index += 1
+            skipWhitespace()
+            var current = 0
+            while index < bytes.count, !at("]") {
+                if current == position {
+                    return find(rest, depth: depth)
+                }
+                guard skipValue(depth: depth) else { return nil }
+                skipWhitespace()
+                current += 1
+                if at(",") {
+                    index += 1
+                    skipWhitespace()
+                } else if !at("]") {
+                    return nil
+                }
+            }
             return nil
         }
 

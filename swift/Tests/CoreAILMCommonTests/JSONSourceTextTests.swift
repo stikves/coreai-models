@@ -42,6 +42,19 @@ struct JSONSourceTextTests {
         #expect(text(json, [Key("v")]) == "3")
     }
 
+    @Test("An array element is found by its index in the coding path, as a tool in tools is")
+    func arrayElementByIndex() {
+        let json = #"{"tools": [{"a": 1}, {"b": [2, 3]}, "x"], "n": 0}"#
+        #expect(text(json, [Key("tools"), Key(index: 0)]) == #"{"a": 1}"#)
+        #expect(text(json, [Key("tools"), Key(index: 1), Key("b"), Key(index: 1)]) == "3")
+        #expect(text(json, [Key("tools"), Key(index: 2)]) == #""x""#)
+        #expect(text(json, [Key("tools"), Key(index: 3)]) == nil)
+        // An array is not an object, so a name doesn't select from it.
+        #expect(text(json, [Key("tools"), Key("0")]) == nil)
+        #expect(text(#"[{"a": 1}, {"a": 2}]"#, [Key(index: 1), Key("a")]) == "2")
+        #expect(text("[]", [Key(index: 0)]) == nil)
+    }
+
     @Test("An escaped key matches by its unescaped name")
     func escapedKey() {
         #expect(text(#"{"na\u006de": [true, null]}"#, [Key("name")]) == "[true, null]")

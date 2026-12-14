@@ -987,29 +987,23 @@ func tokenizeMessages(
         templateMessages.insert(["role": "system", "content": "/no_think"], at: 0)
     }
 
-    let toolSpecs: [[String: any Sendable]]? = tools?.map { tool in
-        var funcDict: [String: any Sendable] = [
-            "name": tool.function.name,
-            "description": tool.function.description ?? "",
-        ]
-        if let params = tool.function.parameters {
-            funcDict["parameters"] = params.templateValue
-        }
-        let spec: [String: any Sendable] = [
-            "type": tool.type,
-            "function": funcDict,
-        ]
-        return spec
-    }
+    // swift-transformers takes tools as Swift dictionaries, whose keys have no order. The template gets the
+    // request's own tools, in the client's order, through `additionalContext`; `toolSpecs` only selects the
+    // template's tool-use variant and is replaced there.
+    let toolSpecs: [[String: any Sendable]]? = tools?.map(\.templateSpec)
+    let orderedTools = tools?.map { TemplateValues.tool(sourceJSON: $0.sourceJSON, spec: $0.templateSpec) }
 
     // Phi-family templates read tools from a system message's `tools` key, not the top-level
     // `tools` variable. Attach the specs there (and synthesize a system message if none exists)
     // only for that dialect, so top-level-`tools` families (e.g. Qwen3) are not perturbed.
     templateMessages = injectToolsIntoSystemMessageIfNeeded(
-        templateMessages, toolSpecs: toolSpecs, detection: toolCallDetection)
+        templateMessages, orderedTools: orderedTools, detection: toolCallDetection)
 
     do {
-        let additionalContext = ReasoningEffort.templateContext(reasoningEffort)
+        var additionalContext = ReasoningEffort.templateContext(reasoningEffort)
+        if let orderedTools {
+            additionalContext.merge(TemplateValues.toolsContext(orderedTools)) { _, new in new }
+        }
         let tokens = try tokenizer.applyChatTemplate(
             messages: templateMessages, tools: toolSpecs,
             additionalContext: additionalContext.isEmpty ? nil : additionalContext)

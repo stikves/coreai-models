@@ -26,12 +26,13 @@ struct TemplateValuesTests {
         return try Template(template).render(["m": try Value(any: message)])
     }
 
+    /// The client's arguments, in the order the client wrote them.
     private static let pastArguments = #"{"query": "files", "limit": 3}"#
 
     @Test("A template that writes each argument gets them all (Qwen3.5)")
     func itemsTemplate() throws {
         let template = "{% for k, v in m.tool_calls[0].function.arguments|items %}<{{ k }}={{ v }}>{% endfor %}"
-        #expect(try renderPastCall(template, arguments: Self.pastArguments) == "<limit=3><query=files>")
+        #expect(try renderPastCall(template, arguments: Self.pastArguments) == "<query=files><limit=3>")
     }
 
     @Test("A template that refuses anything but a mapping renders the call")
@@ -41,16 +42,16 @@ struct TemplateValuesTests {
             {%- if a is not mapping -%}{{ raise_exception('arguments must be a dict') }}{%- endif -%}
             {%- for k, v in a.items() -%}<{{ k }}={{ v }}>{%- endfor -%}
             """
-        #expect(try renderPastCall(template, arguments: Self.pastArguments) == "<limit=3><query=files>")
+        #expect(try renderPastCall(template, arguments: Self.pastArguments) == "<query=files><limit=3>")
     }
 
     @Test("A template that writes the arguments with tojson writes them once, not as a string (Qwen2.5)")
     func tojsonTemplate() throws {
         let template = "{{ m.tool_calls[0].function.arguments | tojson }}"
-        #expect(try renderPastCall(template, arguments: Self.pastArguments) == #"{"limit": 3, "query": "files"}"#)
+        #expect(try renderPastCall(template, arguments: Self.pastArguments) == #"{"query": "files", "limit": 3}"#)
     }
 
-    @Test("A template that also takes a string writes the object as json.dumps does (Qwen3), keys sorted")
+    @Test("A template that also takes a string writes the object as json.dumps does (Qwen3), in the written order")
     func stringOrTojsonTemplate() throws {
         let template = """
             {%- set a = m.tool_calls[0].function.arguments -%}
@@ -58,6 +59,29 @@ struct TemplateValuesTests {
             """
         #expect(
             try renderPastCall(template, arguments: #"{"query":"files","limit":3}"#)
+                == #"{"query": "files", "limit": 3}"#)
+    }
+
+    @Test("Nested arguments keep the written order at every level, with each number's spelling")
+    func nestedArgumentsKeepWrittenOrder() throws {
+        let template = "{{ m.tool_calls[0].function.arguments | tojson }}"
+        let arguments = #"{"zeta": {"b": 1.0, "a": [2, {"y": null, "x": true}]}, "alpha": "é"}"#
+        #expect(
+            try renderPastCall(template, arguments: arguments)
+                == #"{"zeta": {"b": 1.0, "a": [2, {"y": null, "x": true}]}, "alpha": "é"}"#)
+    }
+
+    @Test("Sorted keys are for arguments with no order of their own, as a GeneratedContent's are")
+    func sortedKeyOrder() throws {
+        let template = "{{ m.tool_calls[0].function.arguments | tojson }}"
+        let message: [String: any Sendable] = [
+            "role": "assistant",
+            "tool_calls": [
+                TemplateValues.toolCall(id: "c1", name: "search", arguments: Self.pastArguments, keyOrder: .sorted)
+            ],
+        ]
+        #expect(
+            try Template(template).render(["m": try Value(any: message)])
                 == #"{"limit": 3, "query": "files"}"#)
     }
 
@@ -135,7 +159,7 @@ struct TemplateValuesTests {
         let template = "{{ m.tool_calls[0] | tojson }}"
         #expect(
             try renderPastCall(template, arguments: Self.pastArguments)
-                == #"{"id": "c1", "type": "function", "function": {"name": "search", "arguments": {"limit": 3, "query": "files"}}}"#
+                == #"{"id": "c1", "type": "function", "function": {"name": "search", "arguments": {"query": "files", "limit": 3}}}"#
         )
     }
 
@@ -152,6 +176,48 @@ struct TemplateValuesTests {
     }
 
     // swift-jinja 2.5.1 or later, which these guard: an earlier release would break both.
+
+    // MARK: Tool definitions in the client's order
+
+    /// `json` as `tojson` writes it: Python's `json.dumps`, with ", " and ": " and non-ASCII kept.
+    private func tojson(_ value: Value) throws -> String {
+        try JSON.dumps(value, options: JSON.DumpsOptions(ensureASCII: false))
+    }
+
+    @Test("An object keeps its keys in the order the text writes them, a repeat keeping its first place")
+    func orderedValueKeepsKeyOrder() throws {
+        let value = TemplateValues.orderedValue(#"{"z": 1, "a": {"y": [], "b": {}}, "z": 3}"#)
+        #expect(try value.map(tojson) == #"{"z": 3, "a": {"y": [], "b": {}}}"#)
+    }
+
+    @Test("A number is an int when the text writes no fraction or exponent, a double otherwise")
+    func orderedValueKeepsNumberTypes() throws {
+        let value = TemplateValues.orderedValue(#"[1, 1.0, 2.5, 1e2, -3, true, false, null, "é\u00e9\"q\""]"#)
+        #expect(try value.map(tojson) == #"[1, 1.0, 2.5, 100.0, -3, true, false, null, "éé\"q\""]"#)
+    }
+
+    @Test("Text that is not one JSON value gives nil")
+    func orderedValueRejectsBadText() {
+        #expect(TemplateValues.orderedValue("{") == nil)
+        #expect(TemplateValues.orderedValue("[1,]") == nil)
+        #expect(TemplateValues.orderedValue(#"{"a": 1} x"#) == nil)
+        #expect(TemplateValues.orderedValue(#"{"a" 1}"#) == nil)
+        #expect(TemplateValues.orderedValue("") == nil)
+    }
+
+    @Test("A tool's own text renders as the client wrote it, and a tool without it renders sorted")
+    func toolUsesItsTextThenItsSpec() throws {
+        let text =
+            #"{"type": "function", "function": {"name": "f", "parameters": {"required": ["x"], "type": "object", "properties": {"x": {"minimum": 1, "maximum": 2.5, "default": 1.0}}}}}"#
+        let spec: [String: any Sendable] = ["type": "function", "function": ["name": "f"]]
+        #expect(try tojson(TemplateValues.tool(sourceJSON: text, spec: spec)) == text)
+        #expect(
+            try tojson(TemplateValues.tool(sourceJSON: nil, spec: ["b": 1, "a": 2]))
+                == #"{"a": 2, "b": 1}"#)
+        #expect(
+            try tojson(TemplateValues.tool(sourceJSON: "not json", spec: ["b": 1, "a": 2]))
+                == #"{"a": 2, "b": 1}"#)
+    }
 
     @Test("The same tools render the same way every time, as json.dumps writes them")
     func toolsRenderTheSameEveryTime() throws {

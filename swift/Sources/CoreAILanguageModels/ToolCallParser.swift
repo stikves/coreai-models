@@ -4,6 +4,7 @@
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
 import Foundation
+import Jinja
 import Tokenizers
 
 /// Streaming parser that detects tool call blocks in the model's token stream.
@@ -480,6 +481,21 @@ public func injectToolsIntoSystemMessageIfNeeded(
 ) -> [[String: any Sendable]] {
     guard let toolSpecs, detection?.toolsInSystemMessage == true,
         let toolsJSON = toolsJSONForSystemMessage(toolSpecs)
+    else { return messages }
+    return applyToolsToSystemMessage(messages, toolsJSON: toolsJSON)
+}
+
+/// The server's form of ``injectToolsIntoSystemMessageIfNeeded(_:toolSpecs:detection:)``: the tools are
+/// the request's own, in the client's key order (see `TemplateValues.tool`), written compactly as
+/// `toolsJSONForSystemMessage` writes them.
+package func injectToolsIntoSystemMessageIfNeeded(
+    _ messages: [[String: any Sendable]],
+    orderedTools: [Value]?,
+    detection: ToolCallDetection?
+) -> [[String: any Sendable]] {
+    guard let orderedTools, detection?.toolsInSystemMessage == true,
+        let toolsJSON = try? JSON.dumps(
+            .array(orderedTools), options: JSON.DumpsOptions(ensureASCII: false, separators: (item: ",", key: ":")))
     else { return messages }
     return applyToolsToSystemMessage(messages, toolsJSON: toolsJSON)
 }

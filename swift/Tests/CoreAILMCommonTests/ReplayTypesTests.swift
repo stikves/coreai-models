@@ -58,6 +58,18 @@ struct ReplayTypesTests {
         }
     }
 
+    @Test("A replay line's tools keep the text they were written with, so the template gets their order")
+    func replayToolsKeepTheirText() throws {
+        let tool = #"{"type":"function","function":{"name":"f","parameters":{"type":"object","required":[]}}}"#
+        let line = #"{"id":"t","request":{"messages":[{"role":"user","content":"hi"}],"tools":["# + tool + "]}}"
+        let reqs = try ReplayIO.parseRequests(line)
+        guard case .chat(let chat) = reqs[0].body else {
+            Issue.record("expected a chat body")
+            return
+        }
+        #expect(chat.tools?.map(\.sourceJSON) == [tool])
+    }
+
     @Test("parseRequests skips blanks and comments and orders by timestamp")
     func parseOrdersAndSkips() throws {
         let jsonl = """

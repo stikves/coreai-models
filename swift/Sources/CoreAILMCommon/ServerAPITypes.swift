@@ -607,10 +607,43 @@ public struct ErrorResponse: Encodable, Sendable {
 public struct ToolDefinition: Codable, Sendable {
     public let type: String
     public let function: FunctionDefinition
+    /// The tool object's text as the client wrote it, when the request was decoded with
+    /// ``ChatCompletionRequest/init(json:)``. The chat template gets the tool's keys in this order
+    /// (see `TemplateValues.tool`); nil for a tool built in Swift or decoded without its text.
+    package let sourceJSON: String?
+
+    enum CodingKeys: String, CodingKey {
+        case type, function
+    }
 
     public init(type: String = "function", function: FunctionDefinition) {
         self.type = type
         self.function = function
+        self.sourceJSON = nil
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        type = try container.decode(String.self, forKey: .type)
+        function = try container.decode(FunctionDefinition.self, forKey: .function)
+        sourceJSON = (decoder.userInfo[JSONSourceText.userInfoKey] as? Data)
+            .flatMap { JSONSourceText.text(at: decoder.codingPath, in: $0) }
+    }
+
+    /// The tool as a Swift dictionary, the shape swift-transformers takes for `tools`. Its keys have no
+    /// order, so the template reads the order from `sourceJSON` as well.
+    package var templateSpec: [String: any Sendable] {
+        var funcDict: [String: any Sendable] = [
+            "name": function.name,
+            "description": function.description ?? "",
+        ]
+        if let params = function.parameters {
+            funcDict["parameters"] = params.templateValue
+        }
+        return [
+            "type": type,
+            "function": funcDict,
+        ]
     }
 }
 
@@ -619,12 +652,30 @@ public struct FunctionDefinition: Codable, Sendable {
     public let description: String?
     public let parameters: JSONValue?
     public let strict: Bool?
+    /// The `parameters` object's text as the client wrote it, when decoded with ``ChatCompletionRequest/init(json:)``.
+    /// A forced call's grammar takes its property order from it; nil when there is no text.
+    package let parametersJSON: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name, description, parameters, strict
+    }
 
     public init(name: String, description: String? = nil, parameters: JSONValue? = nil, strict: Bool? = nil) {
         self.name = name
         self.description = description
         self.parameters = parameters
         self.strict = strict
+        self.parametersJSON = nil
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        description = try container.decodeIfPresent(String.self, forKey: .description)
+        parameters = try container.decodeIfPresent(JSONValue.self, forKey: .parameters)
+        strict = try container.decodeIfPresent(Bool.self, forKey: .strict)
+        parametersJSON = (decoder.userInfo[JSONSourceText.userInfoKey] as? Data)
+            .flatMap { JSONSourceText.text(at: decoder.codingPath + [CodingKeys.parameters], in: $0) }
     }
 }
 

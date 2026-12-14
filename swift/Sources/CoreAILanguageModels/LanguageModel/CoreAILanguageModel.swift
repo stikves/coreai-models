@@ -622,11 +622,11 @@ public struct CoreAILanguageModel: LanguageModel {
             let name: String
             let arguments: String
 
-            /// The call as a template's `tool_calls` entry. Decoding sorts the arguments' keys, which
-            /// also makes them render the same way every time: `GeneratedContent` keeps no order of
-            /// its own (its `jsonString` varies from one instance to the next).
+            /// The call as a template's `tool_calls` entry. The keys are sorted, which also makes them render
+            /// the same way every time: `GeneratedContent` keeps no order of its own (its `jsonString`
+            /// varies from one instance to the next).
             var message: any Sendable {
-                TemplateValues.toolCall(id: id, name: name, arguments: arguments)
+                TemplateValues.toolCall(id: id, name: name, arguments: arguments, keyOrder: .sorted)
             }
         }
 

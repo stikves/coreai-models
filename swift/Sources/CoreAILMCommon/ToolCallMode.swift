@@ -99,7 +99,8 @@ extension ChatCompletionRequest {
 /// JSON schemas for forced tool calls.
 enum ToolCallSchema {
     /// `{"name": <the function's name>, "arguments": <its parameters>}`, `name` first so the model writes
-    /// it first. Throws `ServerError.badRequest` when `parameters` is not a JSON object.
+    /// it first. The parameters are the client's text when there is one (so properties keep the client's
+    /// order), else sorted. Throws `ServerError.badRequest` when `parameters` is not a JSON object.
     static func call(for function: FunctionDefinition) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
@@ -111,9 +112,15 @@ enum ToolCallSchema {
         case .object(let members)? where members.isEmpty:
             arguments = #"{"type":"object"}"#
         case .object?:
-            let data = try JSONSerialization.data(
-                withJSONObject: function.parameters!.asJSONObject(), options: [.sortedKeys, .withoutEscapingSlashes])
-            arguments = String(decoding: data, as: UTF8.self)
+            if let text = function.parametersJSON {
+                // The client's own object: its properties in the order it wrote them.
+                arguments = text
+            } else {
+                let data = try JSONSerialization.data(
+                    withJSONObject: function.parameters!.asJSONObject(),
+                    options: [.sortedKeys, .withoutEscapingSlashes])
+                arguments = String(decoding: data, as: UTF8.self)
+            }
         case .string?, .number?, .bool?, .array?:
             throw ServerError.badRequest(
                 #"tools: the parameters of function ""# + function.name + #"" are not a JSON object"#)

@@ -79,6 +79,20 @@ struct ToolCallModeTests {
                         + #"]},"minItems":1}"#))
     }
 
+    @Test("A forced call's grammar takes the tool's properties in the client's order")
+    func forcedSchemaKeepsClientOrder() throws {
+        let tool =
+            #"{"type":"function","function":{"name":"set","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}},"required":["zeta"]}}}"#
+        let body =
+            #"{"messages":[{"role":"user","content":"Hi"}],"tools":["# + tool
+            + #"],"tool_choice":{"type":"function","function":{"name":"set"}}}"#
+        let mode = try ChatCompletionRequest(json: Data(body.utf8)).toolCallMode()
+        #expect(
+            mode.forcedSchema
+                == #"{"type":"object","properties":{"name":{"const":"set"},"arguments":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}},"required":["zeta"]}},"required":["name","arguments"],"additionalProperties":false}"#
+        )
+    }
+
     @Test("A tool without parameters, or with an empty object, takes an empty arguments object")
     func emptyParameters() throws {
         let expected =
