@@ -23,4 +23,15 @@ struct LLMServerArgumentTests {
             try LLMServer.parse(["--model", "bundle", "--prefill-graph", "skip"])
         }
     }
+
+    @Test("--tool-history parses each mode, defaults to auto, and rejects anything else")
+    func parsesToolHistory() throws {
+        #expect(try LLMServer.parse(["--model", "bundle"]).toolHistory == .auto)
+        for mode in ToolHistoryMode.allCases {
+            #expect(try LLMServer.parse(["--model", "bundle", "--tool-history", mode.rawValue]).toolHistory == mode)
+        }
+        #expect(throws: (any Error).self) {
+            try LLMServer.parse(["--model", "bundle", "--tool-history", "foo"])
+        }
+    }
 }

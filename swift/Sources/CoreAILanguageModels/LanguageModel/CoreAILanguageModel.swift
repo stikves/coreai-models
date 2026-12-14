@@ -47,6 +47,8 @@ public struct CoreAILanguageModel: LanguageModel {
     fileprivate let tokenizer: any Tokenizer
     fileprivate let thinkingFormat: ThinkTagParser.Format
     fileprivate let toolCallDetection: ToolCallDetection?
+    /// How past tool calls and results reach the template. Always `.auto`: the FM path has no flag.
+    fileprivate let toolHistory: ToolHistoryRendering
     private let supportsToolCalling: Bool
     fileprivate let supportsReasoning: Bool
     fileprivate let resources: ModelResources
@@ -159,6 +161,7 @@ public struct CoreAILanguageModel: LanguageModel {
         maxWhitespaceCount: Int?
     ) {
         let toolCallDetection = detectToolCallFormat(using: tokenizer)
+        let toolHistory = ToolHistoryRendering.resolve(mode: .auto, tokenizer: tokenizer, detection: toolCallDetection)
         let thinkingFormat = detectThinkingFormat(using: tokenizer)
         self.url = configuration.url
         self.variant = configuration.variant
@@ -170,6 +173,7 @@ public struct CoreAILanguageModel: LanguageModel {
         self.tokenizer = tokenizer
         self.thinkingFormat = thinkingFormat
         self.toolCallDetection = toolCallDetection
+        self.toolHistory = toolHistory
         self.supportsToolCalling = toolCallDetection != nil
         self.supportsReasoning = {
             switch thinkingFormat {
@@ -267,6 +271,7 @@ public struct CoreAILanguageModel: LanguageModel {
                 using: model.tokenizer,
                 tools: request.enabledToolDefinitions,
                 toolCallDetection: model.toolCallDetection,
+                toolHistory: model.toolHistory,
                 reasoningEffort: reasoningEffort,
                 component: "CoreAIExecutor"
             )
@@ -625,10 +630,13 @@ public struct CoreAILanguageModel: LanguageModel {
             using tokenizer: any Tokenizer,
             tools: [Transcript.ToolDefinition] = [],
             toolCallDetection: ToolCallDetection? = nil,
+            toolHistory: ToolHistoryRendering = .template,
             reasoningEffort: String? = nil,
             component: String = "CoreAIExecutor"
         ) -> [Int] {
             var messages: [Message] = []
+            // The raw (name, arguments) of each past call, by the index of its assistant message.
+            var pastCalls: [Int: [(name: String, arguments: String)]] = [:]
 
             for entry in entries {
                 switch entry {
@@ -648,6 +656,7 @@ public struct CoreAILanguageModel: LanguageModel {
                     let calls = toolCalls.map {
                         ToolCallEntry(id: $0.id, name: $0.toolName, arguments: $0.arguments.jsonString)
                     }
+                    pastCalls[messages.count] = calls.map { ($0.name, $0.arguments) }
                     messages.append([
                         "role": "assistant",
                         "content": "" as any Sendable,
@@ -674,6 +683,8 @@ public struct CoreAILanguageModel: LanguageModel {
             }
 
             if messages.isEmpty { return [] }
+
+            messages = toolHistory.apply(messages, calls: pastCalls)
 
             let toolSpecs: [ToolSpec]? = tools.isEmpty ? nil : tools.compactMap { makeToolSpec(from: $0) }
 

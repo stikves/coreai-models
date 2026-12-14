@@ -846,7 +846,8 @@ func makeChatPrompt(
     func render(_ images: ImagePartRendering) -> [Int] {
         tokenizeMessages(
             chatRequest.messages, tools: chatRequest.tools, reasoningEffort: reasoningEffort,
-            tokenizer: state.tokenizer, toolCallDetection: state.toolCallDetection, images: images)
+            tokenizer: state.tokenizer, toolCallDetection: state.toolCallDetection,
+            toolHistory: state.toolHistory, images: images)
     }
     if let vision = state.vision {
         let placeholder = ImagePlaceholders.text(imageTokenId: vision.config.imageTokenId, tokenizer: state.tokenizer)
@@ -906,11 +907,13 @@ enum ImagePartRendering {
 /// A chat request's messages and tools rendered through the model's chat template, as tokens, with
 /// image parts passed as `images` says.
 ///
-/// Internal, not private, so tests can render a request through a real template.
+/// Internal, not private, so tests can render a request through a real template. `toolHistory` decides how
+/// past calls and results reach the template (`ToolHistoryRendering`); `.template` leaves them as the template
+/// takes them.
 func tokenizeMessages(
     _ messages: [ChatMessage], tools: [ToolDefinition]? = nil,
     reasoningEffort: String? = nil, tokenizer: any Tokenizer, toolCallDetection: ToolCallDetection?,
-    images: ImagePartRendering = .omitted
+    toolHistory: ToolHistoryRendering = .template, images: ImagePartRendering = .omitted
 ) -> [Int] {
     var imageIndex = 0
     /// The template value of `content` followed by `suffix`.
@@ -954,6 +957,8 @@ func tokenizeMessages(
     }
 
     var templateMessages: [[String: any Sendable]] = []
+    // The raw (name, arguments) of each past call, by the index of its assistant message, for `toolHistory`.
+    var pastCalls: [Int: [(name: String, arguments: String)]] = [:]
     // Resolved effort is the single source of truth: `none` also injects the legacy `/no_think`
     // literal for models (e.g. Qwen3) that honor it in the system prompt.
     let noThink = ReasoningEffort.disablesThinking(reasoningEffort)
@@ -964,6 +969,7 @@ func tokenizeMessages(
             dict["content"] = render(msg.content)
             if let id = msg.toolCallId { dict["tool_call_id"] = id }
         } else if msg.role == "assistant", let calls = msg.toolCalls, !calls.isEmpty {
+            pastCalls[templateMessages.count] = calls.map { ($0.function.name, $0.function.arguments) }
             dict["tool_calls"] = calls.map { call in
                 TemplateValues.toolCall(id: call.id, name: call.function.name, arguments: call.function.arguments)
             }
@@ -973,6 +979,9 @@ func tokenizeMessages(
         }
         templateMessages.append(dict)
     }
+
+    // Before the `/no_think` insertion, which would shift the indices of `pastCalls`.
+    templateMessages = toolHistory.apply(templateMessages, calls: pastCalls)
 
     if noThink && !messages.contains(where: { $0.role == "system" }) {
         templateMessages.insert(["role": "system", "content": "/no_think"], at: 0)
