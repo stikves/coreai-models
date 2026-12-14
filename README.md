@@ -46,6 +46,8 @@ Some models require additional resources. Language models require a tokenizer, f
 
 Command line interface (CLI) tools are also included for running exported models directly on a Mac (requires Xcode 27.0+). See each model's README for available tools and example invocations.
 
+`tools/agentic/` runs the [pi](https://github.com/badlogic/pi-mono) coding agent, or Xcode through ACP, against a model exported with this repo and served by `llm-server`. See its [README](tools/agentic/README.md).
+
 ## Explore supported models
 
 Find supported models by

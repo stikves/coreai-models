@@ -1,0 +1,4 @@
+# Third-party checkouts, builds, the repo-local pi config and logs (setup.sh writes them).
+3p/
+.venv/
+.ruff_cache/
