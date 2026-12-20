@@ -25,8 +25,10 @@ class ServerConfig:
     variant: str = "auto"  # auto | coreai-pipelined | coreai-sequential | static-shape
     chunk_size: int | None = None
     no_thinking: bool = False
-    # Reply cap when a request omits max_tokens (pi does); llm-server defaults to 512.
+    # Reply cap for requests without max_tokens (llm-server's own default is 512); pi sends its own.
     max_tokens: int | None = None
+    # More llm-server options from --server-args, as given (the launcher's own flags are refused).
+    extra: tuple[str, ...] = ()
 
     def args(self, binary: Path, bundle: Path, model_name: str) -> list[str]:
         cmd = [
@@ -44,13 +46,20 @@ class ServerConfig:
             cmd += ["--max-tokens", str(self.max_tokens)]
         if self.no_thinking:
             cmd.append("--no-thinking")
+        cmd += list(self.extra)
         return cmd
 
-    def shell(self, binary: Path, bundle: Path, model_name: str, log: Path) -> str:
+    def shell(
+        self, binary: Path, bundle: Path, model_name: str, log: Path, exited: Path | None = None
+    ) -> str:
         """The pane command: the server's output on screen and appended to the log (earlier
-        sessions stay in it, each after a header line the app writes)."""
+        sessions stay in it, each after a header line the app writes). It touches `exited` when
+        the server process ends, for any reason."""
         server = shlex.join(self.args(binary, bundle, model_name))
-        return f"{server} 2>&1 | tee -a {shlex.quote(str(log))}"
+        command = f"{server} 2>&1 | tee -a {shlex.quote(str(log))}"
+        if exited is not None:
+            command += f"; touch {shlex.quote(str(exited))}"
+        return command
 
     def describe(self) -> str:
         lane = (
@@ -58,7 +67,7 @@ class ServerConfig:
             if self.concurrent != "1"
             else "single request"
         )
-        reasoning = "off" if self.no_thinking else "on"
+        reasoning = "off (enable_thinking false)" if self.no_thinking else "template default"
         parts = [
             lane,
             f"prefill graph {self.prefill_graph}",
@@ -69,7 +78,38 @@ class ServerConfig:
             parts.append(f"chunk {self.chunk_size}")
         if self.max_tokens:
             parts.append(f"replies up to {self.max_tokens:,} tokens")
+        if self.extra:
+            parts.append("also " + shlex.join(self.extra))
         return ", ".join(parts)
+
+
+# llm-server flags the launcher sets itself, and the launcher option to use instead (None: fixed).
+LAUNCHER_FLAGS = {
+    "--model": "--bundle", "--port": "--port", "--server-model-name": None,
+    "--concurrent-requests": "--batch", "--max-tokens": "--max-reply",
+    "--prefill-graph": "--prefill-graph", "--variant": "--variant",
+    "--chunk-size": "--chunk-size", "--no-thinking": "--thinking off",
+    "--replay": None, "--replay-output": None, "--replay-concurrent": None,
+}  # fmt: skip
+
+
+def server_extra_args(values: list[str], no_thinking: bool) -> list[str]:
+    """--server-args strings split into arguments; raises ValueError for a flag the launcher
+    sets, or a reasoning default that contradicts --no-thinking (llm-server would exit)."""
+    extra = [token for value in values for token in shlex.split(value)]
+    for token in extra:
+        flag = token.split("=", 1)[0]
+        if flag in LAUNCHER_FLAGS:
+            own = LAUNCHER_FLAGS[flag]
+            raise ValueError(
+                f"--server-args {flag}: " + (f"use {own}" if own else "the launcher sets it")
+            )
+        if no_thinking and flag == "--default-reasoning-effort":
+            raise ValueError(
+                "--server-args --default-reasoning-effort: reasoning is off for this session "
+                "(--thinking off, or auto for this model); add --thinking on"
+            )
+    return extra
 
 
 # llm-server is local: never route it through a proxy from the environment or system settings.
@@ -103,10 +143,12 @@ def is_up(port: int) -> bool:
     return True
 
 
-def wait_ready(port: int, timeout: float) -> bool:
+def wait_ready(port: int, timeout: float, exited: Path | None = None) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if is_up(port):
             return True
+        if exited is not None and exited.exists():
+            return False
         time.sleep(1)
     return False

@@ -19,14 +19,16 @@ from . import tmux
 from .agents import (
     DEFAULT_MAX_REPLY,
     default_context,
+    known_issues,
     pi_context_error,
     reply_limit,
     serve_without_thinking,
+    thinking_warning,
     write_pi_models,
 )
-from .model import ModelRequest, describe, ensure_export, preflight
+from .model import ModelRequest, chat_template, describe, ensure_export, preflight
 from .paths import LOGS, PI_ACP_BIN, RUN
-from .server import ServerConfig, is_up
+from .server import ServerConfig, is_up, server_extra_args
 from .session import outro_path
 from .setup import XCODE_AGENTS, build_server, checks, print_checks, xcode_version
 from .util import log, read_json, write_json
@@ -60,6 +62,14 @@ def add_model_args(p: argparse.ArgumentParser) -> None:
         default="auto",
     )
     p.add_argument("--chunk-size", type=int, help="llm-server prefill chunk size")
+    p.add_argument(
+        "--server-args",
+        action="append",
+        default=[],
+        metavar="ARGS",
+        help="More llm-server options as one quoted string, e.g. "
+        "--server-args='--request-timeout 600 --prefix-cache-mb 4096' (repeatable)",
+    )
     p.add_argument(
         "--thinking",
         choices=["auto", "on", "off"],
@@ -101,6 +111,8 @@ def start(mode: str, args: argparse.Namespace, pi_args: list[str] | None = None)
     """`pi.py` / `xcode.py`: everything up to handing the terminal to tmux."""
     if args.batch < 1:
         sys.exit("--batch must be 1 or more")
+    if args.max_reply < 0:
+        sys.exit("--max-reply must be 0 (the whole context) or more")
     items = checks()
     if not all(c.ok for c in items):
         print_checks(items)
@@ -111,6 +123,13 @@ def start(mode: str, args: argparse.Namespace, pi_args: list[str] | None = None)
     req = ModelRequest(
         args.model, default_context(mode, args.context, args.bundle), args.batch, args.bundle
     )
+    no_thinking = serve_without_thinking(req.model, mode, args.thinking)
+    if no_thinking and args.thinking == "auto":
+        log(f"reasoning off for {req.model} with tools (--thinking on to keep it)")
+    try:
+        extra = server_extra_args(args.server_args, no_thinking)
+    except ValueError as e:
+        sys.exit(f"error: {e}")
     # An explicit --context too small for pi: refuse before exporting (bundles are checked below).
     if mode == "pi" and req.context and (error := pi_context_error(req.context)):
         sys.exit(f"error: {error}")
@@ -138,7 +157,11 @@ def start(mode: str, args: argparse.Namespace, pi_args: list[str] | None = None)
     if mode == "pi" and (error := pi_context_error(info.context)):
         sys.exit(f"error: {error}")
     pre = preflight(info)
-    for warning in pre.warnings:
+    warnings = list(pre.warnings)
+    if warning := thinking_warning(no_thinking, chat_template(bundle)):
+        warnings.append(warning)
+    warnings += known_issues(req.model, info.hf_id)
+    for warning in warnings:
         log(f"warning: {warning}")
     if pre.errors:
         sys.exit("\n".join(f"error: {e}" for e in pre.errors))
@@ -149,9 +172,6 @@ def start(mode: str, args: argparse.Namespace, pi_args: list[str] | None = None)
     log("PI Agent is ready")
     server_bin = build_server()
 
-    no_thinking = serve_without_thinking(req.model, mode, args.thinking)
-    if no_thinking and args.thinking == "auto":
-        log(f"reasoning off for {req.model} with tools (--thinking on to keep it)")
     config = ServerConfig(
         port=args.port,
         # The bundle decides: "auto" serves as many requests at once as it was exported for.
@@ -160,11 +180,15 @@ def start(mode: str, args: argparse.Namespace, pi_args: list[str] | None = None)
         variant=args.variant,
         chunk_size=args.chunk_size,
         no_thinking=no_thinking,
-        max_tokens=reply_limit(info, args.max_reply),  # pi sends no max_tokens; same limit
+        # the default for requests without max_tokens; pi sends its own, clamped to the context
+        max_tokens=reply_limit(info, args.max_reply),
+        extra=tuple(extra),
     )
     LOGS.mkdir(parents=True, exist_ok=True)
     server_log = LOGS / f"llm-server-{args.port}.log"
     run_file = RUN / f"{session}.json"
+    # The server pane touches this when llm-server ends, for any reason (wait_ready stops on it).
+    server_exited = RUN / f"{session}.server-exited"
     run = {
         "mode": mode,
         "name": req.name,
@@ -173,10 +197,11 @@ def start(mode: str, args: argparse.Namespace, pi_args: list[str] | None = None)
         "preflight": {
             "estimate": pre.estimate_bytes,
             "limit": pre.limit_bytes,
-            "warnings": pre.warnings,
+            "warnings": warnings,
         },
         "server": config.describe(),
         "log": str(server_log),
+        "server_exited": str(server_exited),
         "sudo_metrics": args.sudo_metrics,
         "acp_bin": str(PI_ACP_BIN),
         "session": session,
@@ -184,14 +209,19 @@ def start(mode: str, args: argparse.Namespace, pi_args: list[str] | None = None)
         "attach": "window" if args.window and tmux.inside_tmux() else
                   "switch" if tmux.inside_tmux() else "outside",
         "command": getattr(args, "command_line", ""),
+        "pi_args": pi_args or [],
         "started": time.time(),
     }  # fmt: skip
     outro_path(run_file).unlink(missing_ok=True)
+    server_exited.unlink(missing_ok=True)
     with server_log.open("a") as f:
         f.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {session}: {run['command']}\n")
+    run["log_offset"] = server_log.stat().st_size  # the stats pane shows only what follows
     write_json(run_file, run)  # the panes read it
 
-    server_pane = tmux.Pane("llm-server", config.shell(server_bin, bundle, req.name, server_log))
+    server_pane = tmux.Pane(
+        "llm-server", config.shell(server_bin, bundle, req.name, server_log, server_exited)
+    )
     stats_pane = tmux.Pane("stats", entry("stats", "--run-file", str(run_file)))
     if mode == "pi":
         agent = entry(

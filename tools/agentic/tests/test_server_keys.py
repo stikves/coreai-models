@@ -18,7 +18,7 @@ SOURCES = [
 # Keys that are not llm-server fields: the run file's and the tool-call stats' own.
 NOT_SERVER = {"info", "preflight", "estimate", "limit", "warnings", "server", "mode", "acp_bin",
               "port", "log", "name", "command", "started", "count", "session", "attach",
-              "sudo_metrics"}  # fmt: skip
+              "sudo_metrics", "server_exited", "log_offset", "pi_args"}  # fmt: skip
 
 
 def keys_read() -> set[str]:

@@ -109,14 +109,36 @@ def test_describe_without_a_cached_config(make_bundle, hf_cache):
 def test_preflight(monkeypatch):
     monkeypatch.setattr(model, "supported_metadata_versions", lambda: ["0.3", "0.2"])
     monkeypatch.setattr(model, "gpu_working_set", lambda memory: 10 * 2**30)
-    big = ModelInfo("m", disk_bytes=9 * 2**30, metadata_version="0.4", context=100_000,
+    big = ModelInfo("m", disk_bytes=9 * 2**30, metadata_version="0.9", context=100_000,
                     attention_layers=8, kv_heads=8, head_dim=128)  # fmt: skip
     result = model.preflight(big, memory=16 * 2**30)
-    assert "metadata version 0.4" in result.errors[0]
+    assert "metadata version 0.9" in result.errors[0]
     assert "over the GPU working set" in result.warnings[0]
     small = ModelInfo("m", disk_bytes=2**30, metadata_version="0.3", context=4096)
     assert model.preflight(small, memory=16 * 2**30).errors == []
 
 
 def test_supported_metadata_versions_come_from_the_swift_source():
-    assert "0.3" in model.supported_metadata_versions()
+    assert {"0.4", "0.3", "0.2"} <= set(model.supported_metadata_versions())
+
+
+def test_supported_metadata_versions_resolve_constants(tmp_path):
+    swift = tmp_path / "ModelBundle.swift"
+    swift.write_text(
+        'static let ngram = "0.4"\nstatic let supportedMetadataVersions = [ngram, "0.3"]\n'
+    )
+    assert model.supported_metadata_versions(swift) == ["0.4", "0.3"]
+    swift.write_text('static let supportedMetadataVersions = [unknownName, "0.3"]\n')
+    assert model.supported_metadata_versions(swift) == []  # unreadable: no check, no false refusal
+
+
+def test_chat_template_from_jinja_or_tokenizer_config(tmp_path):
+    assert model.chat_template(tmp_path) is None
+    (tmp_path / "tokenizer").mkdir()
+    (tmp_path / "tokenizer/tokenizer_config.json").write_text(
+        '{"chat_template": [{"name": "default", "template": "A"}, '
+        '{"name": "tool_use", "template": "B"}]}'
+    )
+    assert model.chat_template(tmp_path) == "A\nB"
+    (tmp_path / "tokenizer/chat_template.jinja").write_text("{{ enable_thinking }}")
+    assert model.chat_template(tmp_path) == "{{ enable_thinking }}"

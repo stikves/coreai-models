@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import shlex
 import subprocess
 import time
 from collections import deque
@@ -80,7 +81,9 @@ def render_outro(run: dict, stats: dict | None, server_stopped: bool, reason: st
             Text("\n".join(log_lines), style="dim"),
         ]
     if run.get("mode") == "pi" and run.get("command"):
-        parts.append(Text(f"\nResume: {run['command']} -- --continue", style="bold"))
+        pi_args = [a for a in run.get("pi_args", []) if a not in ("--continue", "-c")]
+        resume = shlex.join([*pi_args, "--continue"])
+        parts.append(Text(f"\nResume: {run['command']} -- {resume}", style="bold"))
     console = Console(record=True, force_terminal=True, width=100, file=io.StringIO())
     console.print(Panel(Group(*parts), title=f"{run.get('name', '')} session", title_align="left"))
     return console.export_text(styles=True)

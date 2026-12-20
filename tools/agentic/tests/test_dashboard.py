@@ -41,6 +41,13 @@ def test_model_panel():
     assert "batched lane" in out and "too big" in out
 
 
+def test_model_panel_shows_warnings_as_text():
+    # Rich reads only lowercase tags, so "[bold]" is what the escape has to keep as text.
+    run = RUN | {"preflight": {"warnings": ["[Server] x", "[bold] x"]}}
+    out = text(dashboard.model_panel(run))
+    assert "[Server] x" in out and "[bold] x" in out
+
+
 def test_server_panel_states(monkeypatch):
     replies = {"/ready": None, "/v1/stats": None}
     monkeypatch.setattr(dashboard, "get_json", lambda port, path: replies[path])
@@ -63,12 +70,21 @@ def test_server_panel_states(monkeypatch):
         "top_tools": [{"name": "read", "count": 3}],
     }
     out = text(dashboard.server_panel(1))
-    assert "busy" in out and "10 / 100 tokens" in out and "10.0 tok/s" in out and "read×3" in out
+    assert "busy" in out and "10 / 100 tokens in use" in out and "10.0 tok/s" in out
+    assert "read×3" in out and "Prefix cache" not in out
     assert "2 active of 4, 1 queued" in out and "Metal 2.0 GiB of 48.0 GiB" in out
     assert "2.0 GiB (server estimate)" in out
 
     replies["/ready"] = {"device_memory": {"refusing": "low"}}
     assert "refusing requests" in text(dashboard.server_panel(1))
+
+
+def test_server_panel_says_when_the_server_exited(monkeypatch, tmp_path):
+    monkeypatch.setattr(dashboard, "get_json", lambda port, path: None)
+    exited = tmp_path / "s.server-exited"
+    assert "loading or stopped" in text(dashboard.server_panel(1, exited))
+    exited.touch()
+    assert "llm-server exited" in text(dashboard.server_panel(1, exited))
 
 
 def test_system_panel_without_and_with_powermetrics():
@@ -80,3 +96,30 @@ def test_system_panel_without_and_with_powermetrics():
 
 def test_xcode_panel_names_the_adapter():
     assert "/x/bin/pi-acp" in text(dashboard.xcode_panel(RUN))
+
+
+def test_log_watch_keeps_new_distinct_warnings(tmp_path):
+    log = tmp_path / "s.log"
+    log.write_text("Warning: old session\n")
+    watch = dashboard.LogWatch(log, offset=log.stat().st_size)
+    with log.open("a") as f:
+        f.write("Serving m\n")
+        f.write("[Server] Warning: the chat template failed (x); using a plain-text prompt\n")
+        f.write("⚠️  --concurrent-requests auto: serving one request at a time. n-gram\n")
+        f.write("[Server] Warning: the chat template failed (x); using a plain-text prompt\n")
+        f.write("Warning: partial")  # no newline yet
+    warnings = watch.poll()
+    assert len(warnings) == 2 and "chat template failed" in warnings[0]
+    assert "old session" not in str(warnings)
+    with log.open("a") as f:
+        f.write(" line\n")
+    assert watch.poll()[-1] == "Warning: partial line"
+
+
+def test_server_panel_shows_warnings_escaped(monkeypatch):
+    monkeypatch.setattr(
+        dashboard, "get_json", lambda port, path: {"busy": False} if path == "/ready" else None
+    )
+    # Rich reads only lowercase tags, so "[bold]" is the one the escape has to keep as text.
+    out = text(dashboard.server_panel(1, None, ["[Server] Warning: x", "[bold] x"]))
+    assert "[Server] Warning: x" in out and "[bold] x" in out

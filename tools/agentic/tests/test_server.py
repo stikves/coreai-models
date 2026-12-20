@@ -4,6 +4,7 @@
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
@@ -51,3 +52,11 @@ def test_endpoints(fake_server):
 def test_nothing_listening():
     assert not server.is_up(1)
     assert server.get_json(1, "/ready") is None
+
+
+def test_wait_ready_stops_when_the_server_exited(tmp_path):
+    exited = tmp_path / "x.server-exited"
+    exited.touch()
+    start = time.monotonic()
+    assert not server.wait_ready(1, timeout=30, exited=exited)
+    assert time.monotonic() - start < 5

@@ -17,8 +17,9 @@ from .util import read_json, write_json
 
 DEFAULT_MAX_REPLY = 16384
 
-# pi caps a reply at context - prompt - max(4096, 15% of context). Its first prompt (system prompt
-# and tools) is about 3.3K tokens, so an 8K window leaves about 54 tokens for the reply.
+# pi caps a reply at the room the context has left after the prompt and a safety margin of at
+# least 4,096 tokens. Its first prompt (system prompt and tools) is about 3.3K tokens, so a window
+# under 32K leaves replies too little room.
 PI_MIN_CONTEXT = 32768
 
 # Models whose reasoning, with pi's tools in the request, does not give short replies. With
@@ -26,6 +27,24 @@ PI_MIN_CONTEXT = 32768
 # that ran into the reply cap; with reasoning off its replies stayed short. Add a model only after
 # the same check.
 THINKING_OFF_WITH_TOOLS = ("smollm3",)
+
+# Known limits on main for pi's coding loop, matched on the registry name or the Hugging Face id.
+# Each names its issue or pull request: remove an entry when its fix is on main.
+KNOWN_ISSUES = (
+    (("muse-glimmer",), "Muse Glimmer: its template ignores enable_thinking (its switch is "
+     "reasoning_strength, #644), and llm-server keeps no prefix for its sliding-window layers, so "
+     "every turn prefills the whole conversation"),
+    (("smollm3",), "SmolLM3: its template leaves earlier tool calls out of the prompt, so pi's "
+     "tool loops can repeat the same call (fix not on main yet)"),
+    (("gemma4", "gemma-4"), "Gemma 4: tool calls and the reasoning channel are parsed only with "
+     "#648 and #649, not merged yet"),
+)  # fmt: skip
+
+
+def known_issues(model: str, hf_id: str) -> list[str]:
+    """KNOWN_ISSUES entries for this model."""
+    haystack = f"{model} {hf_id}".lower().replace("_", "-")
+    return [text for keys, text in KNOWN_ISSUES if any(k in haystack for k in keys)]
 
 
 def serve_without_thinking(name: str, mode: str, choice: str) -> bool:
@@ -37,6 +56,17 @@ def serve_without_thinking(name: str, mode: str, choice: str) -> bool:
         return True
     lowered = name.lower()
     return mode == "pi" and any(key in lowered for key in THINKING_OFF_WITH_TOOLS)
+
+
+def thinking_warning(no_thinking: bool, template: str | None) -> str | None:
+    """llm-server turns reasoning off only through the template's enable_thinking (#650): say so
+    when the template never reads it."""
+    if no_thinking and template is not None and "enable_thinking" not in template:
+        return (
+            "reasoning stays as the model's template decides: llm-server turns it off only "
+            "through enable_thinking, which this template does not read"
+        )
+    return None
 
 
 def default_context(mode: str, context: int | None, bundle: Path | None) -> int | None:
@@ -105,8 +135,10 @@ def write_pi_models(
             "supportsDeveloperRole": False,
             "supportsReasoningEffort": False,
             "maxTokensField": "max_tokens",
-            # llm-server's stream chunks carry no usage; pi then estimates tokens from the text.
-            "supportsUsageInStreaming": False,
+            # llm-server sends usage in a last chunk when asked (stream_options.include_usage).
+            # pi counts the context from it instead of estimating chars / 4: replies are capped,
+            # and compaction starts, from the real token count.
+            "supportsUsageInStreaming": True,
         },
         "models": [*others, model_entry(name, info, max_reply)],
     }
@@ -128,8 +160,15 @@ def write_pi_models(
 def run_agent(run_file: Path, name: str, port: int, timeout: float, pi_args: list[str]) -> None:
     """The agent pane: wait for llm-server, run pi, and end the session when pi exits."""
     print(f"Waiting for llm-server on port {port}...", flush=True)
-    if not wait_ready(port, timeout):
-        finish(run_file, f"llm-server did not answer within {timeout:.0f} s")
+    exited_path = read_json(run_file).get("server_exited")
+    exited = Path(exited_path) if exited_path else None
+    if not wait_ready(port, timeout, exited):
+        reason = (
+            "llm-server exited before it was ready (see the log lines below)"
+            if exited is not None and exited.exists()
+            else f"llm-server did not answer within {timeout:.0f} s"
+        )
+        finish(run_file, reason)
         return
     code = subprocess.run([str(PI_BIN), "--model", f"{PROVIDER}/{name}", *pi_args]).returncode
     finish(run_file, "pi exited" if code == 0 else f"pi exited with status {code}")

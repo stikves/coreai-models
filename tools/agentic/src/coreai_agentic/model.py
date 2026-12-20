@@ -168,15 +168,41 @@ def describe(name: str, path: Path) -> ModelInfo:
     return info
 
 
+def chat_template(bundle: Path) -> str | None:
+    """The bundle's chat template (tokenizer/chat_template.jinja, else tokenizer_config.json's
+    chat_template); None when the bundle has neither."""
+    folder = bundle / "tokenizer"
+    jinja = folder / "chat_template.jinja"
+    if jinja.is_file():
+        return jinja.read_text(errors="replace")
+    template = read_json(folder / "tokenizer_config.json").get("chat_template")
+    if isinstance(template, list):  # named templates: [{"name": ..., "template": ...}]
+        return "\n".join(t.get("template", "") for t in template if isinstance(t, dict))
+    return template if isinstance(template, str) else None
+
+
 # ---- checks before serving -----------------------------------------------------------------
 
 
-def supported_metadata_versions() -> list[str]:
-    """Read from the Swift source, so this cannot drift from the runtime."""
-    match = re.search(
-        r"supportedMetadataVersions\s*=\s*\[([^\]]*)\]", MODEL_BUNDLE_SWIFT.read_text()
-    )
-    return re.findall(r'"([^"]+)"', match.group(1)) if match else []
+def supported_metadata_versions(source: Path = MODEL_BUNDLE_SWIFT) -> list[str]:
+    """Read from the Swift source, so this cannot drift from the runtime. An entry may be a string
+    literal or a constant declared in the same file (`static let x = "0.4"`). An entry this cannot
+    read gives [], which turns the check off rather than refusing bundles on a guess."""
+    text = source.read_text()
+    match = re.search(r"supportedMetadataVersions\s*=\s*\[([^\]]*)\]", text)
+    if not match:
+        return []
+    versions = []
+    for item in (part.strip() for part in match.group(1).split(",")):
+        if not item:
+            continue
+        if quoted := re.fullmatch(r'"([^"]+)"', item):
+            versions.append(quoted.group(1))
+        elif constant := re.search(rf'\blet\s+{re.escape(item)}\s*=\s*"([^"]+)"', text):
+            versions.append(constant.group(1))
+        else:
+            return []
+    return versions
 
 
 def physical_memory() -> int:

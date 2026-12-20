@@ -9,6 +9,7 @@ Keys: q ends the session (stops llm-server, shows the outro); d detaches from tm
 
 from __future__ import annotations
 
+import re
 import select
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from pathlib import Path
 import psutil
 from rich.console import Group
 from rich.live import Live
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -76,14 +78,51 @@ def model_panel(run: dict) -> Panel:
          f"drafter {yes(info.drafter)}"),
         ("Serving", run.get("server", "")),
     ]  # fmt: skip
-    rows += [("Warning", f"[yellow]{w}[/]") for w in pre.get("warnings", [])]
+    rows += [("Warning", f"[yellow]{escape(w)}[/]") for w in pre.get("warnings", [])]
     return kv(rows, "Model")
 
 
-def server_panel(port: int) -> Panel:
+# Lines llm-server prints for things worth seeing: CLILogger's "Warning: ..." (for one, the chat
+# template failing and a plain-text prompt used instead, #641) and its "⚠️ ..." notices.
+SERVER_WARNING = re.compile(r"^(?:\[\w+\] )?(?:Warning:|\u26a0)")  # ⚠ with or without U+FE0F
+
+
+class LogWatch:
+    """The last few distinct warnings llm-server wrote to the shared log since this session began
+    (`offset`: the log's size when the session started). Reads only what is new on each poll."""
+
+    def __init__(self, path: Path, offset: int = 0, keep: int = 3) -> None:
+        self.path, self.offset, self.keep = path, offset, keep
+        self.warnings: list[str] = []
+
+    def poll(self) -> list[str]:
+        try:
+            with self.path.open("rb") as f:
+                f.seek(self.offset)
+                data = f.read()
+        except OSError:
+            return self.warnings
+        end = data.rfind(b"\n") + 1  # whole lines only; a partial line waits for the next poll
+        self.offset += end
+        for line in data[:end].decode(errors="replace").splitlines():
+            line = line.strip()
+            if SERVER_WARNING.match(line) and line not in self.warnings:
+                self.warnings = [*self.warnings, line][-self.keep :]
+        return self.warnings
+
+
+def server_panel(
+    port: int, exited: Path | None = None, warnings: list[str] | tuple[str, ...] = ()
+) -> Panel:
     ready = get_json(port, "/ready")
     stats = get_json(port, "/v1/stats")
     if ready is None and stats is None:
+        if exited is not None and exited.exists():
+            return kv(
+                [("Status", "[red]llm-server exited[/] (see the server pane or the log)")],
+                "llm-server",
+                "red",
+            )
         return kv(
             [("Status", "[yellow]loading or stopped[/] (see the server pane)")],
             "llm-server",
@@ -121,7 +160,10 @@ def server_panel(port: int) -> Panel:
         if cache:
             used, total = cache.get("used_tokens", 0), cache.get("max_tokens", 0)
             rows.append(
-                ("Prefix cache", f"{used:,} / {total:,} tokens ({cache.get('utilization', 0):.0%})")
+                (
+                    "Context",
+                    f"{used:,} / {total:,} tokens in use ({cache.get('utilization', 0):.0%})",
+                )
             )
     if stats:
         s = stats.get
@@ -138,6 +180,7 @@ def server_panel(port: int) -> Panel:
             ("Prefix hits", f"{s('prefix_hit_rate', 0):.0%} ({s('prefix_hits', 0)} / {lookups})"),
             ("Tool calls", f"{s('total_tool_calls', 0):,}{tools}"),
         ]
+    rows += [("Server", f"[yellow]{escape(w)}[/]") for w in warnings]
     return kv(rows, f"llm-server :{port}", "green")
 
 
@@ -221,9 +264,12 @@ def run_dashboard(run_file: Path) -> None:
     power = start_power_sampler() if run.get("sudo_metrics") else None
     system = SystemSampler(run["port"], power)
     footer = Text("q end the session (stops llm-server)   d detach", style="dim")
+    exited = Path(run["server_exited"]) if run.get("server_exited") else None
+    watch = LogWatch(Path(run["log"]), run.get("log_offset", 0)) if run.get("log") else None
 
     def render() -> Group:
-        parts = [model_panel(run), server_panel(run["port"]), system.panel()]
+        shown = watch.poll() if watch else ()
+        parts = [model_panel(run), server_panel(run["port"], exited, shown), system.panel()]
         if run.get("mode") == "xcode":
             parts.append(xcode_panel(run))
         return Group(*parts, footer)

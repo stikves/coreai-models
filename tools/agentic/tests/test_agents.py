@@ -5,6 +5,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from coreai_agentic import agents
 from coreai_agentic.model import ModelInfo
 
@@ -22,7 +24,7 @@ def test_write_pi_models_points_pi_at_the_server_and_keeps_other_entries(tmp_pat
     providers = json.loads((tmp_path / "models.json").read_text())["providers"]
     assert providers["other"] == {"baseUrl": "http://x"}
     assert providers["coreai"]["baseUrl"] == "http://127.0.0.1:9090/v1"
-    assert providers["coreai"]["compat"]["supportsUsageInStreaming"] is False
+    assert providers["coreai"]["compat"]["supportsUsageInStreaming"] is True
     assert [m["id"] for m in providers["coreai"]["models"]] == ["old", "m"]
     assert providers["coreai"]["models"][1] | {} == {
         "id": "m", "name": "m", "input": ["text"], "reasoning": False,
@@ -57,6 +59,32 @@ def test_serve_without_thinking_truth_table():
     assert agents.serve_without_thinking("smollm3-3b", "xcode", "auto") is False
     assert agents.serve_without_thinking("smollm3-3b", "pi", "on") is False
     assert agents.serve_without_thinking("qwen3-8b", "pi", "off") is True
+
+
+def test_thinking_warning_only_when_off_and_unread():
+    assert agents.thinking_warning(True, "{% if reasoning_strength %}") is not None
+    assert agents.thinking_warning(True, "{% if enable_thinking %}") is None
+    assert agents.thinking_warning(False, "{% if reasoning_strength %}") is None
+    assert agents.thinking_warning(True, None) is None  # no template found: say nothing
+
+
+def test_known_issues_match_name_or_hf_id():
+    assert len(agents.known_issues("muse-glimmer-30b", "meta-models/Muse-Glimmer-30B")) == 1
+    assert "SmolLM3" in agents.known_issues("smollm3-3b", "")[0]
+    assert "Gemma 4" in agents.known_issues("my-bundle", "google/gemma-4-E2B-it")[0]
+    assert agents.known_issues("qwen3-8b", "Qwen/Qwen3-8B") == []
+
+
+def test_run_agent_ends_the_session_when_the_server_exited(tmp_path, monkeypatch):
+    exited = tmp_path / "s.server-exited"
+    exited.touch()
+    run_file = tmp_path / "s.json"
+    run_file.write_text(json.dumps({"port": 1, "server_exited": str(exited)}))
+    ended = []
+    monkeypatch.setattr(agents, "finish", lambda rf, reason: ended.append(reason))
+    monkeypatch.setattr(agents.subprocess, "run", lambda *a, **k: pytest.fail("pi ran"))
+    agents.run_agent(run_file, "m", 1, 30, [])
+    assert ended and "exited before it was ready" in ended[0]
 
 
 def test_default_context_is_pi_minimum_unless_given():

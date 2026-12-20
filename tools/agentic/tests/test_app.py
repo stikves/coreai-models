@@ -57,7 +57,7 @@ def test_pi_mode_lays_out_pi_stats_and_server(stubbed):
     assert "--model m-ctx32k-b4 --port 9090" in agent and agent.endswith("-- --thinking off")
     assert "stats --run-file" in stats
     assert "/b/llm-server" in server and "--concurrent-requests auto" in server
-    assert "--max-tokens 16384" in server  # pi sends no max_tokens; llm-server's default is 512
+    assert "--max-tokens 16384" in server  # the server default; pi also sends max_tokens
     assert calls["attach"] == [
         ["tmux", "attach-session", "-t", "=coreai-m-ctx32k-b4"]
     ]  # waits, then outro
@@ -66,6 +66,11 @@ def test_pi_mode_lays_out_pi_stats_and_server(stubbed):
     run = json.loads((tmp_path / "run/coreai-m-ctx32k-b4.json").read_text())
     assert (run["session"], run["attach"]) == ("coreai-m-ctx32k-b4", "outside")
     assert run["info"]["batch"] == 4 and run["port"] == 9090
+    assert server.endswith(".server-exited")
+    assert run["server_exited"].endswith("coreai-m-ctx32k-b4.server-exited")
+    log = (tmp_path / "logs/llm-server-9090.log").read_text()
+    assert log.startswith("\n=== ") and "coreai-m-ctx32k-b4: " in log
+    assert run["log_offset"] == len(log.encode())
 
 
 def test_xcode_mode_has_no_agent_pane(stubbed):
@@ -78,8 +83,8 @@ def test_xcode_mode_has_no_agent_pane(stubbed):
 
 def test_unreadable_bundle_stops_before_tmux(stubbed, monkeypatch):
     _, calls = stubbed
-    monkeypatch.setattr(app, "preflight", lambda info: Preflight(["metadata 0.4"], [], 1, 2))
-    with pytest.raises(SystemExit, match="metadata 0.4"):
+    monkeypatch.setattr(app, "preflight", lambda info: Preflight(["metadata 0.9"], [], 1, 2))
+    with pytest.raises(SystemExit, match="metadata 0.9"):
         app.start("pi", args())
     assert calls["tmux"] == []
 
@@ -95,6 +100,37 @@ def test_thinking_flag_and_its_old_alias():
     assert args().thinking == "auto"
     assert args("--thinking", "on").thinking == "on"
     assert args("--no-thinking").thinking == "off"  # hidden alias for --thinking off
+
+
+def test_negative_max_reply_is_refused(stubbed):
+    with pytest.raises(SystemExit, match="--max-reply must be 0"):
+        app.start("pi", args("--max-reply", "-1"))
+
+
+def test_thinking_off_warns_when_the_template_ignores_it(stubbed, capsys):
+    tmp_path, _ = stubbed
+    tok = tmp_path / "exports/m-b4/tokenizer"
+    tok.mkdir()
+    (tok / "chat_template.jinja").write_text("{{ reasoning_strength }}")
+    app.start("pi", args("--thinking", "off"))
+    assert "does not read" in capsys.readouterr().out
+    run = json.loads((tmp_path / "run/coreai-m-ctx32k.json").read_text())
+    assert any("enable_thinking" in w for w in run["preflight"]["warnings"])
+
+
+def test_server_args_reach_the_server_pane(stubbed):
+    _, calls = stubbed
+    app.start(
+        "pi", args("--server-args=--request-timeout 600", "--server-args", "--verbose --top-p 0.9")
+    )
+    server = pane_commands(calls)[2]
+    assert "--request-timeout 600 --verbose --top-p 0.9 2>&1 | tee -a" in server
+
+
+def test_server_args_refuse_launcher_flags_before_export(stubbed, monkeypatch):
+    monkeypatch.setattr(app, "ensure_export", lambda req: pytest.fail("exported"))
+    with pytest.raises(SystemExit, match="use --max-reply"):
+        app.start("pi", args("--server-args=--max-tokens 9"))
 
 
 def test_xcode_refuses_pi_arguments():

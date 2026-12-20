@@ -40,6 +40,13 @@ def test_outro_lists_the_final_numbers(tmp_path):
     assert "Resume: tools/agentic/pi.py --model m -- --continue" in out
 
 
+def test_resume_keeps_the_pi_arguments():
+    run = {"name": "m", "mode": "pi", "command": "tools/agentic/pi.py --model m",
+           "pi_args": ["--tools", "read,bash", "--continue"]}  # fmt: skip
+    out = plain(session.render_outro(run, STATS, True, "pi exited"))
+    assert "Resume: tools/agentic/pi.py --model m -- --tools read,bash --continue" in out
+
+
 def test_outro_without_stats_or_a_stopped_server():
     out = plain(session.render_outro({"name": "m", "mode": "xcode"}, None, False, "q"))
     assert "not answering" in out and "still running" in out and "Resume" not in out

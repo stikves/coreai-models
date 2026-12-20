@@ -25,6 +25,17 @@ Any LLM preset in the registry should work (`uv run coreai.model.registry` lists
 works depends on the model's tool-call behavior and on llm-server's tool-call handling. Small models
 can struggle with pi's tools, so check a model on your own tasks before relying on it.
 
+**Known limits on main.** The app prints these at start and shows them in the stats pane:
+
+- Muse Glimmer: its template ignores `enable_thinking` (its switch is `reasoning_strength`, #644), and
+  llm-server keeps no prefix for its sliding-window layers, so every turn prefills the whole
+  conversation.
+- SmolLM3: its template leaves earlier tool calls out of the prompt, so pi's tool loops can repeat the
+  same call (fix not on main yet).
+- Gemma 4: tool calls and the reasoning channel are parsed only with #648 and #649, not merged yet.
+
+`muse-glimmer-30b` is used in the examples for its long-context 4-bit preset; mind the first entry.
+
 **Not verified yet:** the Xcode mode (`xcode.py`) has not been run end to end on this branch. Treat it
 as untested until you have run it on your Mac.
 
@@ -82,8 +93,9 @@ instead.
 | `--bundle PATH` | Serve this bundle folder instead of `exports/<name>`. |
 | `--port N` | llm-server port (default 8080). A port that already serves is refused. |
 | `--prefill-graph`, `--variant`, `--chunk-size` | Passed to llm-server. |
-| `--thinking {auto,on,off}` | llm-server reasoning. `auto` (default) turns it off for pi on models that need it (SmolLM3: with pi's tools, reasoning makes short replies unreliable); `--thinking on` keeps it. `--no-thinking` is still accepted as `--thinking off`. |
+| `--thinking {auto,on,off}` | llm-server reasoning: `off` serves with `--no-thinking`, which sets the template's `enable_thinking` to false; a template that does not read it is unaffected (the app warns). `on` leaves the template's default. `auto` (default) is `off` for pi on SmolLM3 (with pi's tools, reasoning makes short replies unreliable) and `on` otherwise. `--no-thinking` is still accepted as `--thinking off`. |
 | `--max-reply N` | Most tokens in one reply (default 16,384; `0`: the whole context). |
+| `--server-args 'ARGS'` | More llm-server options, quoted as one string (repeatable): `--server-args='--request-timeout 600'`, `--prefix-cache-mb N`, `--temperature T`, `--top-p P`, `--verbose` (logs each request's prompt token count). Flags the app sets itself are refused with the option to use instead. Use the `=` form for a single flag (`--server-args=--verbose`). |
 | `--sudo-metrics` | Also run `sudo powermetrics` for Neural Engine and power. The stats pane asks for your password (sudo remembers it per terminal, and the pane is one). |
 | `--window`, `--restart` | See above. |
 | `pi.py ... -- ARGS` | Extra arguments for pi. |
@@ -104,26 +116,27 @@ Context   65,536 tokens x batch 1
 KV cache  ≈ 9.0 GiB at full context
 Fits      ≈ 11.1 GiB of ≈ 48.0 GiB (GPU limit)
 Bundle    metadata 0.3, prefill graph no, drafter no
-Serving   single request, prefill graph auto, engine auto, reasoning on
+Serving   single request, prefill graph auto, engine auto, reasoning template default
 ```
 
 (An example from a SmolLM3-3B bundle; the numbers come from your bundle and Mac.) The KV cache estimate counts the attention
 layers only; gated delta net layers keep a small fixed-size state.
 
 It refuses a bundle whose metadata version the runtime does not read (the list comes from
-`ModelBundle.swift`), and warns when weights plus the KV cache at full context and batch exceed the GPU
+`ModelBundle.swift`: string literals and constants declared in that file), and warns when weights plus the KV cache at full context and batch exceed the GPU
 working set (`iogpu.wired_limit_mb`, else about 75% of memory).
 
 ## Replies, streaming and context
 
-- pi streams every reply. llm-server's stream carries no token usage, so pi is told
-  (`supportsUsageInStreaming: false`) and estimates the context from the text.
-- One reply may use up to `--max-reply` tokens (default 16,384, never more than the context; `0` for
-  the whole context). llm-server runs with `--max-tokens` set to it, since pi sends no `max_tokens`
-  and llm-server's own default is 512. A cap matters for small models, which can fall into a loop
-  until something stops them; press Esc in pi to stop a reply. A reply cut at the cap ends with
-  "Response was truncated"; say "continue" for more. A reply that stops earlier hit the end of the
-  context, and pi recovers by compacting the conversation and retrying.
+- pi streams every reply and asks for the token usage at its end (`stream_options.include_usage`).
+  llm-server sends it, so pi's context count, reply cap and compaction use real token counts.
+- pi asks for up to `--max-reply` tokens per reply (default 16,384, never more than the context; `0` for
+  the whole context), less when the context has less room. llm-server gets the same cap as
+  `--max-tokens`, its default for clients that send none. A cap matters for small models, which can fall
+  into a loop until something stops them; press Esc in pi to stop a reply. A reply cut at the cap ends
+  with "Response was truncated"; say "continue" for more. A prompt that leaves no room to reply gets
+  a 400 `context_length_exceeded` from llm-server, which pi treats as an overflow: it compacts the
+  conversation and retries.
 - pi's compaction reserve scales with the window (a quarter of it, at most pi's 16k default).
 - Presets can cap the context low: `smollm3-3b` exports at 8,192 tokens, and pi's system prompt and
   tools take about 3k of that. pi needs at least 32,768 (its reply cap leaves too little room below
@@ -131,10 +144,13 @@ working set (`iogpu.wired_limit_mb`, else about 75% of memory).
 
 ## Stats
 
-- **llm-server**: `/ready` (busy, prefix cache, refusing requests when memory is short) and
+- **llm-server**: `/ready` (busy, context in use, refusing requests when memory is short) and
   `/v1/stats` (requests, tokens, average prefill and decode speed, prefix hit rate, tool calls).
 - **Memory**: phys_footprint of llm-server and of pi / pi-acp, system memory and memory pressure.
 - **CPU**: per process and system. **GPU**: device utilization and in-use memory (IOAccelerator).
+- **Warnings**: the server panel also shows llm-server's last warnings for this session (for one, a chat
+  template that failed, after which llm-server uses a plain-text prompt; check the prompt token counts
+  with `--server-args=--verbose`), and 'exited' when the server has stopped.
 - **Neural Engine**: shown as N/A unless `--sudo-metrics`; then the Neural Engine, GPU and CPU power
   from `powermetrics` (power, not utilization). Nothing else needs sudo.
 
@@ -151,7 +167,8 @@ build llm-server; `xcode.py` itself needs 27.2+ for custom agents), then:
 
 `setup.sh --check` prints the checklist only, `--rebuild` rebuilds, `--update` moves pi to its newest
 release that is also on npm and pi-acp to its newest commit (update the pins in
-`src/coreai_agentic/paths.py` to keep them).
+`src/coreai_agentic/paths.py` to keep them). Before moving the pins, check that the tag is on npm
+(`npm view @earendil-works/pi-ai versions`); `setup.sh --update` does that.
 
 ## Network and telemetry
 
