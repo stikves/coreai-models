@@ -47,6 +47,51 @@ def tail(path: Path, lines: int = 5) -> list[str]:
         return [line.rstrip() for line in deque(f, maxlen=lines)]
 
 
+# pi's options (packages/coding-agent/src/cli/args.ts, v1.8.0) that take a value, and those that
+# take none. An unknown option takes the next word as its value, as pi does.
+PI_VALUE_FLAGS = {
+    "--mode", "--provider", "--model", "--api-key", "--system-prompt", "--append-system-prompt",
+    "--name", "-n", "--session-id", "--fork", "--session-dir", "--models", "--tools", "-t",
+    "--exclude-tools", "-xt", "--thinking", "--export", "--extension", "-e", "--skill",
+    "--prompt-template", "--theme", "--tui-mode",
+}  # fmt: skip
+PI_NO_VALUE_FLAGS = {
+    "-h", "--help", "-v", "--version", "--verbose", "--offline", "--no-extensions", "-ne",
+    "--no-mcp", "--no-skills", "-ns", "--no-prompt-templates", "-np", "--no-themes",
+    "--no-context-files", "-nc", "--approve", "-a", "--no-approve", "-na", "--no-tools", "-nt",
+    "--no-builtin-tools", "-nbt", "--list-models", "--use-theme",
+}  # fmt: skip
+# Options that conflict with --continue (one-shot, the session picker, no session), and --session,
+# which takes a path.
+PI_DROPPED_FLAGS = {"-c", "--continue", "-r", "--resume", "-p", "--print", "--no-session"}
+
+
+def resume_args(pi_args: list[str]) -> list[str]:
+    """The pi options the session started with, for the resume hint. The prompt (positional words
+    and @files) and the options that conflict with --continue are left out."""
+    kept, i = [], 0
+    while i < len(pi_args):
+        arg = pi_args[i]
+        i += 1
+        if arg in PI_DROPPED_FLAGS:
+            continue
+        if arg == "--session":  # takes a session path, which goes too
+            i += 1
+            continue
+        if not arg.startswith("-") or arg.startswith("@"):  # a prompt word, or a file
+            continue
+        kept.append(arg)
+        takes_value = arg in PI_VALUE_FLAGS or (
+            arg not in PI_NO_VALUE_FLAGS
+            and i < len(pi_args)
+            and not pi_args[i].startswith(("-", "@"))
+        )
+        if takes_value and i < len(pi_args):
+            kept.append(pi_args[i])
+            i += 1
+    return kept
+
+
 def render_outro(run: dict, stats: dict | None, server_stopped: bool, reason: str) -> str:
     """The outro as text with terminal colors, so it prints the same in a pane or a shell."""
     table = Table.grid(padding=(0, 2))
@@ -81,8 +126,7 @@ def render_outro(run: dict, stats: dict | None, server_stopped: bool, reason: st
             Text("\n".join(log_lines), style="dim"),
         ]
     if run.get("mode") == "pi" and run.get("command"):
-        pi_args = [a for a in run.get("pi_args", []) if a not in ("--continue", "-c")]
-        resume = shlex.join([*pi_args, "--continue"])
+        resume = shlex.join([*resume_args(run.get("pi_args", [])), "--continue"])
         parts.append(Text(f"\nResume: {run['command']} -- {resume}", style="bold"))
     console = Console(record=True, force_terminal=True, width=100, file=io.StringIO())
     console.print(Panel(Group(*parts), title=f"{run.get('name', '')} session", title_align="left"))

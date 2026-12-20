@@ -137,7 +137,7 @@ def start(mode: str, args: argparse.Namespace, pi_args: list[str] | None = None)
     if tmux.has_session(session) and not args.window:
         if not args.restart:
             log(f"Session {session} is already running, attaching (--restart to replace it)")
-            show(tmux.Layout(session, "coreai", []), RUN / f"{session}.json")
+            show(tmux.Layout(session, "coreai", []), existing_run_file(session, args.port))
             return
         stop_session(session, args.port)
 
@@ -186,9 +186,11 @@ def start(mode: str, args: argparse.Namespace, pi_args: list[str] | None = None)
     )
     LOGS.mkdir(parents=True, exist_ok=True)
     server_log = LOGS / f"llm-server-{args.port}.log"
-    run_file = RUN / f"{session}.json"
+    run_file = run_file_for(session, args.port)
     # The server pane touches this when llm-server ends, for any reason (wait_ready stops on it).
-    server_exited = RUN / f"{session}.server-exited"
+    server_exited = run_file.with_suffix(".server-exited")
+    # Created once the server pane is copied to the log; llm-server waits for it (see shell()).
+    log_ready = run_file.with_suffix(".log-ready")
     run = {
         "mode": mode,
         "name": req.name,
@@ -214,13 +216,14 @@ def start(mode: str, args: argparse.Namespace, pi_args: list[str] | None = None)
     }  # fmt: skip
     outro_path(run_file).unlink(missing_ok=True)
     server_exited.unlink(missing_ok=True)
+    log_ready.unlink(missing_ok=True)
     with server_log.open("a") as f:
         f.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {session}: {run['command']}\n")
     run["log_offset"] = server_log.stat().st_size  # the stats pane shows only what follows
     write_json(run_file, run)  # the panes read it
 
     server_pane = tmux.Pane(
-        "llm-server", config.shell(server_bin, bundle, req.name, server_log, server_exited)
+        "llm-server", config.shell(server_bin, bundle, req.name, server_exited, log_ready)
     )
     stats_pane = tmux.Pane("stats", entry("stats", "--run-file", str(run_file)))
     if mode == "pi":
@@ -238,8 +241,29 @@ def start(mode: str, args: argparse.Namespace, pi_args: list[str] | None = None)
     layout = tmux.Layout(session, session if in_current else "coreai", panes, in_current)
     log(f"Starting llm-server at port {args.port}")
     log("Starting PI Agent" + (", and linking to Xcode" if mode == "xcode" else ""))
-    layout.create(tmux.run_tmux)
+    pane_ids = layout.create(tmux.run_tmux)
+    # llm-server writes to its pane's terminal; the pane's output goes to the log from here on.
+    # It starts only once log_ready exists, so a failed pipe is logged and the server starts anyway.
+    try:
+        tmux.run_tmux(tmux.log_pipe(pane_ids["llm-server"], server_log))
+    except RuntimeError as e:
+        log(f"warning: llm-server's output is not copied to {server_log}: {e}")
+    log_ready.touch()
     show(layout, run_file)
+
+
+def run_file_for(session: str, port: int) -> Path:
+    """This launch's run file (its server-exited marker sits beside it). Keyed by session and
+    port, so two --window launches of one model on different ports keep their own files."""
+    return RUN / f"{session}-{port}.json"
+
+
+def existing_run_file(session: str, port: int) -> Path:
+    """The run file of a running session, whatever its port; else this launch's."""
+    for run_file in sorted(RUN.glob(f"{session}-*.json")):
+        if read_json(run_file).get("session") == session:
+            return run_file
+    return run_file_for(session, port)
 
 
 def sessions_on_port(port: int) -> list[str]:

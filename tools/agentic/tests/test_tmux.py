@@ -2,6 +2,8 @@
 #
 # Use of this source code is governed by a BSD-3-clause license that can
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
+from pathlib import Path
+
 from coreai_agentic import tmux
 from coreai_agentic.tmux import Layout, Pane
 
@@ -25,7 +27,7 @@ def test_three_panes_main_left_two_stacked_right():
     layout = Layout(
         "s", "coreai", [Pane("pi", "PI"), Pane("stats", "ST"), Pane("llm-server", "SV")]
     )
-    assert layout.create(run) == "%0"
+    assert layout.create(run) == {"pi": "%0", "stats": "%1", "llm-server": "%2"}
     assert calls[0][:3] == ["new-session", "-d", "-P"] and calls[0][-1] == "PI"
     splits = [c for c in calls if c[0] == "split-window"]
     assert [(c[1], c[c.index("-t") + 1], c[-1]) for c in splits] == [
@@ -35,6 +37,13 @@ def test_three_panes_main_left_two_stacked_right():
     titles = [(c[2], c[4]) for c in calls if c[0] == "select-pane" and "-T" in c]
     assert titles == [("%0", "pi"), ("%1", "stats"), ("%2", "llm-server")]
     assert calls[-1] == ["select-pane", "-t", "%0"]
+
+
+def test_log_pipe_appends_the_pane_output_to_the_log():
+    assert tmux.log_pipe("%2", Path("/l/x.log")) == [
+        "pipe-pane", "-o", "-t", "%2", "cat >> /l/x.log"]  # fmt: skip
+    # tmux runs the command with sh, so a path with spaces is quoted for it.
+    assert tmux.log_pipe("%2", Path("/l/my logs/x.log"))[-1] == "cat >> '/l/my logs/x.log'"
 
 
 def test_two_panes_stacked_in_the_current_session():

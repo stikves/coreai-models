@@ -58,19 +58,26 @@ def test_pi_mode_lays_out_pi_stats_and_server(stubbed):
     assert "stats --run-file" in stats
     assert "/b/llm-server" in server and "--concurrent-requests auto" in server
     assert "--max-tokens 16384" in server  # the server default; pi also sends max_tokens
+    assert "tee" not in server  # the pane's output goes to the log by pipe-pane, below
     assert calls["attach"] == [
         ["tmux", "attach-session", "-t", "=coreai-m-ctx32k-b4"]
     ]  # waits, then outro
     assert calls["pi_models"][0][0] == "m-ctx32k-b4"
 
-    run = json.loads((tmp_path / "run/coreai-m-ctx32k-b4.json").read_text())
+    run = json.loads((tmp_path / "run/coreai-m-ctx32k-b4-9090.json").read_text())
     assert (run["session"], run["attach"]) == ("coreai-m-ctx32k-b4", "outside")
     assert run["info"]["batch"] == 4 and run["port"] == 9090
-    assert server.endswith(".server-exited")
-    assert run["server_exited"].endswith("coreai-m-ctx32k-b4.server-exited")
+    assert server.endswith(".server-exited'")
+    assert run["server_exited"].endswith("coreai-m-ctx32k-b4-9090.server-exited")
     log = (tmp_path / "logs/llm-server-9090.log").read_text()
     assert log.startswith("\n=== ") and "coreai-m-ctx32k-b4: " in log
     assert run["log_offset"] == len(log.encode())
+    # The server pane (%2 here) is copied to the log from the moment the layout exists.
+    assert ["pipe-pane", "-o", "-t", "%2", f"cat >> {tmp_path / 'logs/llm-server-9090.log'}"] in (
+        calls["tmux"]
+    )
+    assert "log-ready" in server  # the server waits for the pipe (see the marker test below)
+    assert (tmp_path / "run/coreai-m-ctx32k-b4-9090.log-ready").exists()
 
 
 def test_xcode_mode_has_no_agent_pane(stubbed):
@@ -78,7 +85,8 @@ def test_xcode_mode_has_no_agent_pane(stubbed):
     app.start("xcode", args("--batch", "4"))
     stats, server = pane_commands(calls)
     assert "stats" in stats and "llm-server" in server
-    assert json.loads((tmp_path / "run/coreai-m-b4-xcode.json").read_text())["mode"] == "xcode"
+    run = json.loads((tmp_path / "run/coreai-m-b4-xcode-8080.json").read_text())
+    assert run["mode"] == "xcode"
 
 
 def test_unreadable_bundle_stops_before_tmux(stubbed, monkeypatch):
@@ -114,7 +122,7 @@ def test_thinking_off_warns_when_the_template_ignores_it(stubbed, capsys):
     (tok / "chat_template.jinja").write_text("{{ reasoning_strength }}")
     app.start("pi", args("--thinking", "off"))
     assert "does not read" in capsys.readouterr().out
-    run = json.loads((tmp_path / "run/coreai-m-ctx32k.json").read_text())
+    run = json.loads((tmp_path / "run/coreai-m-ctx32k-8080.json").read_text())
     assert any("enable_thinking" in w for w in run["preflight"]["warnings"])
 
 
@@ -124,7 +132,8 @@ def test_server_args_reach_the_server_pane(stubbed):
         "pi", args("--server-args=--request-timeout 600", "--server-args", "--verbose --top-p 0.9")
     )
     server = pane_commands(calls)[2]
-    assert "--request-timeout 600 --verbose --top-p 0.9 2>&1 | tee -a" in server
+    assert "--request-timeout 600 --verbose --top-p 0.9" in server
+    assert "tee" not in server
 
 
 def test_server_args_refuse_launcher_flags_before_export(stubbed, monkeypatch):
@@ -143,7 +152,8 @@ def test_inside_tmux_switches_the_client(stubbed, monkeypatch):
     monkeypatch.setenv("TMUX", "/tmp/tmux-501/default,1,0")
     app.start("pi", args())
     assert calls["exec"] == [["tmux", "switch-client", "-t", "=coreai-m-ctx32k"]]
-    assert json.loads((tmp_path / "run/coreai-m-ctx32k.json").read_text())["attach"] == "switch"
+    run = json.loads((tmp_path / "run/coreai-m-ctx32k-8080.json").read_text())
+    assert run["attach"] == "switch"
 
 
 def test_show_prints_the_outro_after_the_session(tmp_path, monkeypatch, capsys):
@@ -160,6 +170,65 @@ def test_show_prints_the_outro_after_the_session(tmp_path, monkeypatch, capsys):
 def holder_run_file(tmp_path, name="coreai-old", port=8080, **extra):
     (tmp_path / "run").mkdir(exist_ok=True)
     (tmp_path / "run" / f"{name}.json").write_text(json.dumps({"port": port, **extra}))
+
+
+def test_log_ready_is_fresh_before_the_panes_and_set_after_the_pipe(stubbed, monkeypatch):
+    tmp_path, _ = stubbed
+    (tmp_path / "run").mkdir(exist_ok=True)
+    ready = tmp_path / "run/coreai-m-ctx32k-8080.log-ready"
+    ready.touch()  # stale, from an earlier launch: must not let this server start early
+    seen = []
+    fake = app.tmux.run_tmux
+
+    def spy(args):
+        if args[0] in ("new-session", "split-window", "pipe-pane"):
+            seen.append((args[0], ready.exists()))
+        return fake(args)
+
+    monkeypatch.setattr(app.tmux, "run_tmux", spy)
+    app.start("pi", args())
+    assert seen == [("new-session", False), ("split-window", False), ("split-window", False),
+                    ("pipe-pane", False)]  # fmt: skip
+    assert ready.exists()  # set once the pipe is attached
+
+
+def test_a_failed_log_pipe_still_starts_the_server(stubbed, monkeypatch, capsys):
+    tmp_path, _ = stubbed
+    fake = app.tmux.run_tmux
+
+    def failing(args):
+        if args[0] == "pipe-pane":
+            raise RuntimeError("tmux pipe-pane failed: no server")
+        return fake(args)
+
+    monkeypatch.setattr(app.tmux, "run_tmux", failing)
+    app.start("pi", args())  # no exception: the session still starts
+    out = capsys.readouterr().out
+    assert "warning: llm-server's output is not copied" in out and "no server" in out
+    assert (tmp_path / "run/coreai-m-ctx32k-8080.log-ready").exists()
+
+
+def test_two_window_launches_of_one_model_keep_their_own_files(stubbed):
+    tmp_path, _ = stubbed
+    app.start("pi", args("--window", "--port", "8080"))
+    app.start("pi", args("--window", "--port", "9090"))
+    first = json.loads((tmp_path / "run/coreai-m-ctx32k-8080.json").read_text())
+    second = json.loads((tmp_path / "run/coreai-m-ctx32k-9090.json").read_text())
+    assert first["session"] == second["session"] and first["port"] != second["port"]
+    assert first["server_exited"] != second["server_exited"]
+
+
+def test_attaching_to_a_running_session_shows_its_own_run_file(stubbed, monkeypatch):
+    tmp_path, _ = stubbed
+    (tmp_path / "run").mkdir(exist_ok=True)
+    running = {"session": "coreai-m-ctx32k", "port": 8080}
+    (tmp_path / "run/coreai-m-ctx32k-8080.json").write_text(json.dumps(running))
+    (tmp_path / "run/coreai-m-ctx32k-8080-other.json").write_text(json.dumps({"session": "x"}))
+    monkeypatch.setattr(app.tmux, "has_session", lambda name: name == "coreai-m-ctx32k")
+    shown = []
+    monkeypatch.setattr(app, "show", lambda layout, run_file: shown.append(run_file))
+    app.start("pi", args("--port", "9090"))  # a different port: the running session still wins
+    assert shown == [tmp_path / "run/coreai-m-ctx32k-8080.json"]
 
 
 def test_another_session_on_the_port_is_named(stubbed, monkeypatch):

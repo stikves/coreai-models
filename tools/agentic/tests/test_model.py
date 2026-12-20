@@ -118,8 +118,45 @@ def test_preflight(monkeypatch):
     assert model.preflight(small, memory=16 * 2**30).errors == []
 
 
+def test_supported_metadata_versions_ignore_comments_and_annotations(tmp_path):
+    swift = tmp_path / "ModelBundle.swift"
+    swift.write_text(
+        'static let url = "https://example.com"\n'
+        '// static let supportedMetadataVersions = ["0.2"]\n'
+        'static let ngram: String = "0.4" // the current one\n'
+        "static let supportedMetadataVersions: [String] = [\n"
+        "    Self.ngram,   // trailing comment, with a comma\n"
+        '    "0.3",\n'
+        "]\n"
+    )
+    assert model.supported_metadata_versions(swift) == ["0.4", "0.3"]
+
+
+def test_supported_metadata_versions_refuse_to_guess(tmp_path):
+    swift = tmp_path / "ModelBundle.swift"
+    swift.write_text(
+        'enum Nested { static let x = "9.9" }\n'
+        'static let x = "0.4"\n'
+        'static let supportedMetadataVersions = [x, "0.3"]\n'
+    )
+    assert model.supported_metadata_versions(swift) == []  # x is declared twice: which one?
+    swift.write_text('static let supportedMetadataVersions = Set(["0.3"])\n')
+    assert model.supported_metadata_versions(swift) == []  # a form this does not read
+    assert model.supported_metadata_versions(tmp_path / "missing.swift") == []
+
+
+def test_preflight_says_when_the_version_check_is_off(monkeypatch):
+    monkeypatch.setattr(model, "supported_metadata_versions", lambda: [])
+    monkeypatch.setattr(model, "gpu_working_set", lambda memory: 10 * 2**30)
+    result = model.preflight(ModelInfo("m", metadata_version="0.9", context=4096), memory=2**34)
+    assert result.errors == []  # no check, so no refusal
+    assert "could not read the supported metadata versions" in result.warnings[0]
+
+
 def test_supported_metadata_versions_come_from_the_swift_source():
-    assert {"0.4", "0.3", "0.2"} <= set(model.supported_metadata_versions())
+    # The tree's own list: 0.3 and 0.2 on every tree. Trees with Qwen4 bundles add 0.4 through a
+    # named constant, which test_supported_metadata_versions_resolve_constants covers.
+    assert {"0.3", "0.2"} <= set(model.supported_metadata_versions())
 
 
 def test_supported_metadata_versions_resolve_constants(tmp_path):
@@ -130,6 +167,15 @@ def test_supported_metadata_versions_resolve_constants(tmp_path):
     assert model.supported_metadata_versions(swift) == ["0.4", "0.3"]
     swift.write_text('static let supportedMetadataVersions = [unknownName, "0.3"]\n')
     assert model.supported_metadata_versions(swift) == []  # unreadable: no check, no false refusal
+
+
+def test_chat_template_skips_a_null_named_template(tmp_path):
+    (tmp_path / "tokenizer").mkdir()
+    (tmp_path / "tokenizer/tokenizer_config.json").write_text(
+        '{"chat_template": [{"name": "default", "template": null}, '
+        '{"name": "tool_use", "template": "B"}]}'
+    )
+    assert model.chat_template(tmp_path) == "B"
 
 
 def test_chat_template_from_jinja_or_tokenizer_config(tmp_path):

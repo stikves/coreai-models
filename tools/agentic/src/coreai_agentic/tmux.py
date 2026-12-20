@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 
 def inside_tmux() -> bool:
@@ -27,6 +29,11 @@ def inside_tmux() -> bool:
 def session_name(model_name: str) -> str:
     """tmux target names cannot hold '.' or ':'."""
     return "coreai-" + re.sub(r"[^A-Za-z0-9_-]+", "-", model_name)
+
+
+def log_pipe(pane: str, log: Path) -> list[str]:
+    """`tmux *args` that append everything the pane shows to `log`, from now on."""
+    return ["pipe-pane", "-o", "-t", pane, f"cat >> {shlex.quote(str(log))}"]
 
 
 def has_session(name: str) -> bool:
@@ -61,10 +68,10 @@ class Layout:
     panes: list[Pane]
     in_current_session: bool = False  # --window inside tmux
 
-    def create(self, tmux: Callable[[list[str]], str]) -> str:
+    def create(self, tmux: Callable[[list[str]], str]) -> dict[str, str]:
         """Make the window and its panes. Panes are addressed by id, so a user's base-index or
         pane-base-index setting does not matter. `tmux(args)` runs `tmux *args` and returns stdout.
-        Returns the main pane's id."""
+        Returns each pane's id by title."""
         cols, rows = shutil.get_terminal_size((200, 50))
         first, *rest = self.panes
         new_pane = ["-P", "-F", "#{pane_id}"]
@@ -86,6 +93,7 @@ class Layout:
             splits = [("-v", "35%", main)]
         else:  # three panes: main on the left, two stacked on the right
             splits = [("-h", "45%", main), ("-v", "25%", None)]  # stats get most of the height
+        ids = {first.title: main}
         previous = main
         for (direction, size, parent), pane in zip(splits, rest, strict=True):
             pane_id = tmux(
@@ -101,9 +109,9 @@ class Layout:
                 ]
             )
             tmux(["select-pane", "-t", pane_id, "-T", pane.title])
-            previous = pane_id
+            ids[pane.title] = previous = pane_id
         tmux(["select-pane", "-t", main])
-        return main
+        return ids
 
     def attach_command(self) -> list[str] | None:
         """How to show it: None when the new window is already current."""

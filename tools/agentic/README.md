@@ -150,7 +150,8 @@ working set (`iogpu.wired_limit_mb`, else about 75% of memory).
 - **CPU**: per process and system. **GPU**: device utilization and in-use memory (IOAccelerator).
 - **Warnings**: the server panel also shows llm-server's last warnings for this session (for one, a chat
   template that failed, after which llm-server uses a plain-text prompt; check the prompt token counts
-  with `--server-args=--verbose`), and 'exited' when the server has stopped.
+  with `--server-args=--verbose`). When the server has stopped, the panel says 'exited' with those
+  warnings and the last two log lines.
 - **Neural Engine**: shown as N/A unless `--sudo-metrics`; then the Neural Engine, GPU and CPU power
   from `powermetrics` (power, not utilization). Nothing else needs sudo.
 

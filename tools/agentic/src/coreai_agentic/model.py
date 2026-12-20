@@ -170,38 +170,62 @@ def describe(name: str, path: Path) -> ModelInfo:
 
 def chat_template(bundle: Path) -> str | None:
     """The bundle's chat template (tokenizer/chat_template.jinja, else tokenizer_config.json's
-    chat_template); None when the bundle has neither."""
+    chat_template); None when the bundle has neither. None also when the tokenizer is not embedded
+    and llm-server reads the template from the Hub: the reasoning check then says nothing."""
     folder = bundle / "tokenizer"
     jinja = folder / "chat_template.jinja"
     if jinja.is_file():
         return jinja.read_text(errors="replace")
     template = read_json(folder / "tokenizer_config.json").get("chat_template")
     if isinstance(template, list):  # named templates: [{"name": ..., "template": ...}]
-        return "\n".join(t.get("template", "") for t in template if isinstance(t, dict))
+        return "\n".join(
+            t["template"]
+            for t in template
+            if isinstance(t, dict) and isinstance(t.get("template"), str)
+        )
     return template if isinstance(template, str) else None
 
 
 # ---- checks before serving -----------------------------------------------------------------
 
 
+# A Swift // comment, or a string literal (kept, so a "//" inside one is not taken for a comment).
+_SWIFT_COMMENT_OR_STRING = re.compile(r'("(?:[^"\\\n]|\\.)*")|//[^\n]*')
+
+
 def supported_metadata_versions(source: Path = MODEL_BUNDLE_SWIFT) -> list[str]:
     """Read from the Swift source, so this cannot drift from the runtime. An entry may be a string
-    literal or a constant declared in the same file (`static let x = "0.4"`). An entry this cannot
-    read gives [], which turns the check off rather than refusing bundles on a guess."""
-    text = source.read_text()
-    match = re.search(r"supportedMetadataVersions\s*=\s*\[([^\]]*)\]", text)
+    literal or a constant declared in the same file (`static let x = "0.4"`, typed or not). An
+    entry this cannot read, a constant declared twice with different values, or a file that cannot
+    be read gives [], which turns the check off (preflight says so) rather than refusing on a guess.
+    """
+    try:
+        text = source.read_text()
+    except OSError:
+        return []
+    text = _SWIFT_COMMENT_OR_STRING.sub(lambda m: m.group(1) or "", text)
+    match = re.search(r"\bsupportedMetadataVersions\s*(?::[^=\n]+)?=\s*\[([^\]]*)\]", text)
     if not match:
         return []
     versions = []
     for item in (part.strip() for part in match.group(1).split(",")):
         if not item:
             continue
+        item = re.sub(r"^(?:Self|ModelBundle)\.", "", item)
         if quoted := re.fullmatch(r'"([^"]+)"', item):
             versions.append(quoted.group(1))
-        elif constant := re.search(rf'\blet\s+{re.escape(item)}\s*=\s*"([^"]+)"', text):
-            versions.append(constant.group(1))
-        else:
+            continue
+        if not re.fullmatch(r"\w+", item):
             return []
+        values = {
+            value.group(1)
+            for value in re.finditer(
+                rf'\b(?:let|var)\s+{re.escape(item)}\s*(?::\s*String\s*)?=\s*"([^"]+)"', text
+            )
+        }
+        if len(values) != 1:
+            return []
+        versions.append(values.pop())
     return versions
 
 
@@ -234,7 +258,12 @@ def preflight(info: ModelInfo, memory: int | None = None) -> Preflight:
     """
     errors, warnings = [], []
     supported = supported_metadata_versions()
-    if supported and info.metadata_version not in supported:
+    if not supported:
+        warnings.append(
+            "could not read the supported metadata versions from ModelBundle.swift; "
+            "the metadata version check is off"
+        )
+    elif info.metadata_version not in supported:
         errors.append(
             f"metadata version {info.metadata_version} is not one the runtime reads "
             f"({', '.join(supported)}); the bundle exports but cannot be served yet"

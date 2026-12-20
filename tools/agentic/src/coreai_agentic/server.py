@@ -50,16 +50,35 @@ class ServerConfig:
         return cmd
 
     def shell(
-        self, binary: Path, bundle: Path, model_name: str, log: Path, exited: Path | None = None
+        self,
+        binary: Path,
+        bundle: Path,
+        model_name: str,
+        exited: Path | None = None,
+        ready: Path | None = None,
     ) -> str:
-        """The pane command: the server's output on screen and appended to the log (earlier
-        sessions stay in it, each after a header line the app writes). It touches `exited` when
-        the server process ends, for any reason."""
+        """The pane command. llm-server runs on the pane's own terminal, so its output is
+        line-buffered; the app copies the pane to the log with tmux pipe-pane. It touches
+        `exited` when the server process ends, for any reason. With `ready`, it waits (up to 5 s)
+        for that file before it starts llm-server: the app creates it once the pipe is attached,
+        so the first lines are logged too. The command runs under /bin/sh, whatever the user's
+        login shell is."""
         server = shlex.join(self.args(binary, bundle, model_name))
-        command = f"{server} 2>&1 | tee -a {shlex.quote(str(log))}"
+        steps = []
         if exited is not None:
-            command += f"; touch {shlex.quote(str(exited))}"
-        return command
+            marker = shlex.quote(str(exited))
+            # Ctrl-C reaches the shell too (same process group): the trap writes the marker and
+            # exits, which also ends the wait for `ready`.
+            steps.append(f"trap {shlex.quote(f'touch {marker}; exit')} INT")
+        if ready is not None:
+            flag = shlex.quote(str(ready))
+            steps.append(
+                f"i=0; while [ ! -e {flag} ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done"
+            )
+        steps.append(server)
+        if exited is not None:
+            steps.append(f"touch {marker}")
+        return shlex.join(["/bin/sh", "-c", "; ".join(steps)])
 
     def describe(self) -> str:
         lane = (
@@ -95,20 +114,30 @@ LAUNCHER_FLAGS = {
 
 def server_extra_args(values: list[str], no_thinking: bool) -> list[str]:
     """--server-args strings split into arguments; raises ValueError for a flag the launcher
-    sets, or a reasoning default that contradicts --no-thinking (llm-server would exit)."""
+    sets, or a reasoning default that contradicts the session's reasoning setting: "none" needs
+    reasoning off (llm-server would turn it off without the stats pane knowing), any other value
+    needs it on."""
     extra = [token for value in values for token in shlex.split(value)]
-    for token in extra:
-        flag = token.split("=", 1)[0]
+    for i, token in enumerate(extra):
+        flag, _, inline = token.partition("=")
         if flag in LAUNCHER_FLAGS:
             own = LAUNCHER_FLAGS[flag]
             raise ValueError(
                 f"--server-args {flag}: " + (f"use {own}" if own else "the launcher sets it")
             )
-        if no_thinking and flag == "--default-reasoning-effort":
-            raise ValueError(
-                "--server-args --default-reasoning-effort: reasoning is off for this session "
-                "(--thinking off, or auto for this model); add --thinking on"
-            )
+        if flag == "--default-reasoning-effort":
+            effort = inline or (extra[i + 1] if i + 1 < len(extra) else "")
+            if effort.strip().lower() == "none":
+                if not no_thinking:
+                    raise ValueError(
+                        "--server-args --default-reasoning-effort none: reasoning is on for this "
+                        "session; use --thinking off"
+                    )
+            elif no_thinking:
+                raise ValueError(
+                    "--server-args --default-reasoning-effort: reasoning is off for this session "
+                    "(--thinking off, or auto for this model); add --thinking on"
+                )
     return extra
 
 

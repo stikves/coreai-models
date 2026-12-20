@@ -15,6 +15,7 @@ import subprocess
 import sys
 import termios
 import tty
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -76,7 +77,7 @@ def model_panel(run: dict) -> Panel:
         ("Fits", f"≈ {gib(pre.get('estimate', 0))} of ≈ {gib(pre.get('limit', 0))} (GPU limit)"),
         ("Bundle", f"metadata {info.metadata_version}, prefill graph {yes(info.prefill_graph)}, "
          f"drafter {yes(info.drafter)}"),
-        ("Serving", run.get("server", "")),
+        ("Serving", escape(run.get("server", ""))),
     ]  # fmt: skip
     rows += [("Warning", f"[yellow]{escape(w)}[/]") for w in pre.get("warnings", [])]
     return kv(rows, "Model")
@@ -89,11 +90,13 @@ SERVER_WARNING = re.compile(r"^(?:\[\w+\] )?(?:Warning:|\u26a0)")  # ⚠ with or
 
 class LogWatch:
     """The last few distinct warnings llm-server wrote to the shared log since this session began
-    (`offset`: the log's size when the session started). Reads only what is new on each poll."""
+    (`offset`: the log's size when the session started), and the last two non-empty lines.
+    Reads only what is new on each poll."""
 
     def __init__(self, path: Path, offset: int = 0, keep: int = 3) -> None:
         self.path, self.offset, self.keep = path, offset, keep
         self.warnings: list[str] = []
+        self.tail: deque[str] = deque(maxlen=2)
 
     def poll(self) -> list[str]:
         try:
@@ -106,23 +109,29 @@ class LogWatch:
         self.offset += end
         for line in data[:end].decode(errors="replace").splitlines():
             line = line.strip()
+            if not line:
+                continue
+            self.tail.append(line)
             if SERVER_WARNING.match(line) and line not in self.warnings:
                 self.warnings = [*self.warnings, line][-self.keep :]
         return self.warnings
 
 
 def server_panel(
-    port: int, exited: Path | None = None, warnings: list[str] | tuple[str, ...] = ()
+    port: int,
+    exited: Path | None = None,
+    warnings: list[str] | tuple[str, ...] = (),
+    tail: list[str] | tuple[str, ...] | deque[str] = (),
 ) -> Panel:
     ready = get_json(port, "/ready")
     stats = get_json(port, "/v1/stats")
     if ready is None and stats is None:
         if exited is not None and exited.exists():
-            return kv(
-                [("Status", "[red]llm-server exited[/] (see the server pane or the log)")],
-                "llm-server",
-                "red",
-            )
+            # The warnings and the last log lines say why it ended; they are the summary.
+            rows = [("Status", "[red]llm-server exited[/] (see the server pane or the log)")]
+            rows += [("Server", f"[yellow]{escape(w)}[/]") for w in warnings]
+            rows += [("Log", f"[dim]{escape(line)}[/]") for line in tail]
+            return kv(rows, "llm-server", "red")
         return kv(
             [("Status", "[yellow]loading or stopped[/] (see the server pane)")],
             "llm-server",
@@ -269,7 +278,8 @@ def run_dashboard(run_file: Path) -> None:
 
     def render() -> Group:
         shown = watch.poll() if watch else ()
-        parts = [model_panel(run), server_panel(run["port"], exited, shown), system.panel()]
+        tail = watch.tail if watch else ()
+        parts = [model_panel(run), server_panel(run["port"], exited, shown, tail), system.panel()]
         if run.get("mode") == "xcode":
             parts.append(xcode_panel(run))
         return Group(*parts, footer)

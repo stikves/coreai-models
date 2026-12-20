@@ -48,6 +48,11 @@ def test_model_panel_shows_warnings_as_text():
     assert "[Server] x" in out and "[bold] x" in out
 
 
+def test_model_panel_shows_the_serving_line_as_text():
+    out = text(dashboard.model_panel(RUN | {"server": "batched lane, also [bold] x"}))
+    assert "also [bold] x" in out
+
+
 def test_server_panel_states(monkeypatch):
     replies = {"/ready": None, "/v1/stats": None}
     monkeypatch.setattr(dashboard, "get_json", lambda port, path: replies[path])
@@ -85,6 +90,17 @@ def test_server_panel_says_when_the_server_exited(monkeypatch, tmp_path):
     assert "loading or stopped" in text(dashboard.server_panel(1, exited))
     exited.touch()
     assert "llm-server exited" in text(dashboard.server_panel(1, exited))
+    # After the exit, the warnings and the last log lines are the summary: they show, escaped.
+    out = text(
+        dashboard.server_panel(
+            1,
+            exited,
+            ["[Server] Warning: x"],
+            ["Fatal error: boom", "[bold] Error: Unknown option --x"],
+        )
+    )
+    assert "[Server] Warning: x" in out
+    assert "Fatal error: boom" in out and "[bold] Error: Unknown option --x" in out
 
 
 def test_system_panel_without_and_with_powermetrics():
@@ -111,9 +127,14 @@ def test_log_watch_keeps_new_distinct_warnings(tmp_path):
     warnings = watch.poll()
     assert len(warnings) == 2 and "chat template failed" in warnings[0]
     assert "old session" not in str(warnings)
+    assert list(watch.tail) == [
+        "⚠️  --concurrent-requests auto: serving one request at a time. n-gram",
+        "[Server] Warning: the chat template failed (x); using a plain-text prompt",
+    ]
     with log.open("a") as f:
         f.write(" line\n")
     assert watch.poll()[-1] == "Warning: partial line"
+    assert list(watch.tail)[-1] == "Warning: partial line"
 
 
 def test_server_panel_shows_warnings_escaped(monkeypatch):

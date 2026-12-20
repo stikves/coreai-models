@@ -47,6 +47,16 @@ def test_resume_keeps_the_pi_arguments():
     assert "Resume: tools/agentic/pi.py --model m -- --tools read,bash --continue" in out
 
 
+def test_resume_args_keep_only_the_option_arguments():
+    assert session.resume_args(["fix the failing test"]) == []
+    assert session.resume_args(["--tools", "read,bash", "fix it", "@notes.md"]) == [
+        "--tools", "read,bash"]  # fmt: skip
+    assert session.resume_args(
+        ["-p", "--verbose", "-r", "--no-session", "--session", "x.jsonl", "-c", "--thinking", "off"]
+    ) == ["--verbose", "--thinking", "off"]  # fmt: skip
+    assert session.resume_args(["--foo", "bar", "baz"]) == ["--foo", "bar"]  # unknown: a value
+
+
 def test_outro_without_stats_or_a_stopped_server():
     out = plain(session.render_outro({"name": "m", "mode": "xcode"}, None, False, "q"))
     assert "not answering" in out and "still running" in out and "Resume" not in out
