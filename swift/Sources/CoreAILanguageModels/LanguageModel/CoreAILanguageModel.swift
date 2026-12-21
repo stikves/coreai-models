@@ -48,6 +48,8 @@ public struct CoreAILanguageModel: LanguageModel {
     fileprivate let bundle: LanguageModelBundle
     fileprivate let tokenizer: any Tokenizer
     fileprivate let thinkingFormat: ThinkTagParser.Format
+    /// How the chat template turns reasoning off and sets its level.
+    let reasoningControls: ReasoningControls
     fileprivate let toolCallDetection: ToolCallDetection?
     private let supportsToolCalling: Bool
     fileprivate let supportsReasoning: Bool
@@ -164,6 +166,7 @@ public struct CoreAILanguageModel: LanguageModel {
     ) {
         let toolCallDetection = detectToolCallFormat(using: tokenizer)
         let thinkingFormat = detectThinkingFormat(using: tokenizer)
+        self.reasoningControls = ReasoningControls.detect(using: tokenizer)
         self.url = configuration.url
         self.variant = configuration.variant
         self.kvCacheStrategy = configuration.kvCacheStrategy
@@ -277,6 +280,12 @@ public struct CoreAILanguageModel: LanguageModel {
             if #available(FoundationModels 2.0, *) {
                 reasoningEffort = Self.reasoningEffortString(from: request.contextOptions.reasoningLevel)
             }
+            // A template with levels and no off switch gets its lowest level for `none`, as in llm-server.
+            let applied = model.reasoningControls.applied(to: reasoningEffort)
+            if let warning = applied.warning {
+                _ = CLILogger.warnOnce(warning, "Warning: \(warning)", component: "CoreAIExecutor")
+            }
+            reasoningEffort = applied.effort
 
             let toolPlan = try Self.toolCallingPlan(
                 mode: request.generationOptions.toolCallingMode, enabledTools: request.enabledToolDefinitions)
@@ -858,7 +867,7 @@ public struct CoreAILanguageModel: LanguageModel {
                 return [:]
             }
             if e.lowercased() == "none" { return ["enable_thinking": false] }
-            return ["reasoning_effort": e, "enable_thinking": true]
+            return ["reasoning_effort": e, "reasoning_strength": e, "enable_thinking": true]
         }
 
         /// Converts a `ToolDefinition` into the `ToolSpec` format expected by

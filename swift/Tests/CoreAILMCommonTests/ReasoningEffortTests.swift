@@ -28,7 +28,7 @@ struct ReasoningEffortTests {
             let context = ReasoningEffort.templateContext(level)
             #expect((context["reasoning_effort"] as? String) == level)
             #expect((context["enable_thinking"] as? Bool) == true)
-            #expect(context["reasoning_strength"] == nil)
+            #expect((context["reasoning_strength"] as? String) == level)
         }
     }
 

@@ -21,10 +21,10 @@ public enum ReasoningEffortError: Error, CustomStringConvertible {
 /// Resolves a reasoning-effort value into chat-template keyword arguments, which are then passed to
 /// `applyChatTemplate(additionalContext:)`.
 ///
-/// Reasoning models expose their thinking budget through different chat-template variables (for
-/// example `reasoning_effort` or a boolean `enable_thinking`). Binding the canonical value to each
-/// known variable lets one request field drive them all: a chat template reads only the variables
-/// it references, so setting the others alongside is safe.
+/// Reasoning models expose their thinking budget through different chat-template variables
+/// (`reasoning_effort`, `reasoning_strength` for Muse Glimmer 30B, or a boolean `enable_thinking`).
+/// Binding the canonical value to each known variable lets one request field drive them all: a chat
+/// template reads only the variables it references, so setting the others alongside is safe.
 public enum ReasoningEffort {
     /// Canonical value that requests no reasoning.
     public static let none = "none"
@@ -34,7 +34,7 @@ public enum ReasoningEffort {
     /// - `nil` or empty returns an empty dictionary, so the template keeps its own default.
     /// - `"none"` sets `enable_thinking` to `false` for templates that support disabling reasoning.
     /// - any level (for example `low`, `medium`, `high`) binds the level to `reasoning_effort` and
-    ///   sets `enable_thinking` to `true`.
+    ///   `reasoning_strength` and sets `enable_thinking` to `true`.
     public static func templateContext(_ effort: String?) -> [String: any Sendable] {
         guard let value = effort?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
             return [:]
@@ -44,6 +44,7 @@ public enum ReasoningEffort {
         }
         return [
             "reasoning_effort": value,
+            "reasoning_strength": value,
             "enable_thinking": true,
         ]
     }

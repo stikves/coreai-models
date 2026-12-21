@@ -134,6 +134,8 @@ final class ServerState: @unchecked Sendable {
     /// Whether the chat template handles the `developer` role itself (its source mentions it), so a
     /// `developer` message reaches it as `developer` instead of `system`.
     let templateKnowsDeveloperRole: Bool
+    /// How the chat template turns reasoning off and sets its level.
+    let reasoningControls: ReasoningControls
     /// Stable identifier for the backend configuration, echoed on responses as
     /// `system_fingerprint`. Reproducible outputs (same `seed` + prompt) are only
     /// guaranteed while this value is unchanged; it changes when output-affecting
@@ -193,6 +195,7 @@ final class ServerState: @unchecked Sendable {
         self.toolCallOpenMarkerTokenId = toolCallDetection?.openMarkerTokenId(in: tokenizer)
         self.thinkingFormat = detectThinkingFormat(using: tokenizer)
         self.templateKnowsDeveloperRole = templateKnowsDeveloperRole
+        self.reasoningControls = ReasoningControls.detect(using: tokenizer)
         self.systemFingerprint = Self.makeSystemFingerprint(
             config: config, engine: engine, batchSize: batchServing?.scheduler.maxConcurrent ?? 1)
         self.batchServing = batchServing

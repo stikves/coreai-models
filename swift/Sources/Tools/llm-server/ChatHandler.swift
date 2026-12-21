@@ -457,7 +457,7 @@ private func handleNonStreamingRequest(
     let data = try JSONEncoder().encode(outcome.response)
     return Response(
         status: .ok,
-        headers: [.contentType: "application/json"],
+        headers: headers([.contentType: "application/json"], warnings: responseWarnings(chatRequest, state: state)),
         body: .init(byteBuffer: ByteBuffer(data: data))
     )
 }
@@ -478,6 +478,7 @@ private func handlePaddedNonStreamingRequest(
     chatRequest: ChatCompletionRequest, state: ServerState, sessionID: String? = nil, access: RequestAccess,
     deadline: SuspendingClock.Instant? = nil
 ) async throws -> Response {
+    let fields = headers([.contentType: "application/json"], warnings: responseWarnings(chatRequest, state: state))
     let generation = Task {
         defer { access.release() }
         return try await runChatCompletion(
@@ -493,7 +494,7 @@ private func handlePaddedNonStreamingRequest(
     }
     if let early {
         return Response(
-            status: .ok, headers: [.contentType: "application/json"],
+            status: .ok, headers: fields,
             body: .init(byteBuffer: ByteBuffer(data: try JSONEncoder().encode(early.response))))
     }
 
@@ -512,7 +513,7 @@ private func handlePaddedNonStreamingRequest(
         }
         try? await writer.finish(nil)
     }
-    return Response(status: .ok, headers: [.contentType: "application/json"], body: body)
+    return Response(status: .ok, headers: fields, body: body)
 }
 
 // MARK: - Streaming (SSE)
@@ -572,15 +573,15 @@ func prepareStreaming(
 
     let samplingConfig = try makeSamplingConfig(for: chatRequest, toolCallMode: toolCallMode, state: state)
 
-    let requestedEffort = ReasoningEffort.resolve(
-        request: chatRequest.reasoningEffort, default: state.config.defaultReasoningEffort)
-    let reasoningEffort = promptReasoningEffort(requestedEffort, hasOutputSchema: outputSchema != nil)
-    if let requestedEffort, reasoningEffort != requestedEffort {
-        CLILogger.log(
-            "[\(requestID)] constrained reply: reasoning_effort \(requestedEffort) ignored", component: "Server")
+    let reasoning = promptReasoning(
+        requested: ReasoningEffort.resolve(
+            request: chatRequest.reasoningEffort, default: state.config.defaultReasoningEffort),
+        hasOutputSchema: outputSchema != nil, controls: state.reasoningControls)
+    for warning in reasoning.warnings {
+        _ = CLILogger.warnOnce(warning, "[\(requestID)] Warning: \(warning)", component: "Server")
     }
     let prompt = try await makeChatPrompt(
-        chatRequest, reasoningEffort: reasoningEffort, state: state, sessionID: sessionID)
+        chatRequest, reasoningEffort: reasoning.effort, state: state, sessionID: sessionID)
     let promptTokens = prompt.tokens
     let stopSequences = buildStopSequences(
         stop: chatRequest.stop,
@@ -616,11 +617,62 @@ func prepareStreaming(
         toolCallMode: toolCallMode, outputSchema: outputSchema)
 }
 
-/// The reasoning effort a request's prompt renders with: `requested`, except that a reply constrained to a
-/// schema is JSON from its first token and cannot reason, so its prompt turns thinking off instead of
-/// opening a reasoning block the reply never closes.
-func promptReasoningEffort(_ requested: String?, hasOutputSchema: Bool) -> String? {
-    hasOutputSchema && !ReasoningEffort.disablesThinking(requested) ? ReasoningEffort.none : requested
+/// The reasoning effort a request's prompt renders with, and a warning for each way it differs from the
+/// one asked for.
+struct PromptReasoning: Equatable {
+    let effort: String?
+    let warnings: [String]
+}
+
+/// The reasoning effort a request's prompt renders with: `requested`, except that
+/// - a reply constrained to a schema is JSON from its first token and cannot reason, so its prompt turns
+///   thinking off instead of opening a reasoning block the reply never closes;
+/// - a template with levels and no off switch gets its lowest level for `none`.
+///
+/// Only an effort the client or the server's default asked for is warned about.
+func promptReasoning(requested: String?, hasOutputSchema: Bool, controls: ReasoningControls) -> PromptReasoning {
+    var effort = requested
+    var warnings: [String] = []
+    if hasOutputSchema && !ReasoningEffort.disablesThinking(requested) {
+        effort = ReasoningEffort.none
+        if let requested {
+            warnings.append("reasoning_effort \(requested) ignored: a reply constrained to a JSON schema cannot reason")
+        }
+    }
+    let applied = controls.applied(to: effort)
+    effort = applied.effort
+    if requested != nil, let warning = applied.warning { warnings.append(warning) }
+    return PromptReasoning(effort: effort, warnings: warnings)
+}
+
+/// The warnings a chat request's response carries in `Warning` headers. Computed from the request alone,
+/// so a response that starts before its prompt is rendered (`--pad-slow-replies`) carries them too. A
+/// request that `prepareStreaming` refuses gets a 400 instead, so its warnings do not matter.
+func responseWarnings(_ chatRequest: ChatCompletionRequest, state: ServerState) -> [String] {
+    guard let toolCallMode = try? chatRequest.toolCallMode() else { return [] }
+    return promptReasoning(
+        requested: ReasoningEffort.resolve(
+            request: chatRequest.reasoningEffort, default: state.config.defaultReasoningEffort),
+        hasOutputSchema: replySchema(chatRequest, toolCallMode: toolCallMode) != nil,
+        controls: state.reasoningControls
+    ).warnings
+}
+
+/// HTTP response headers with one `Warning: 299 - "<text>"` field per warning: an argument the server
+/// did not use as given. 299 is RFC 7234's miscellaneous persistent warning; RFC 9111 retired the header
+/// for caches, and the Kubernetes API server still sends it this way. Clients that do not know it ignore it.
+func headers(_ fields: HTTPFields, warnings: [String]) -> HTTPFields {
+    var fields = fields
+    for warning in warnings {
+        let quoted = warning.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        fields.append(HTTPField(name: .warning, value: "299 - \"\(quoted)\""))
+    }
+    return fields
+}
+
+extension HTTPField.Name {
+    static let warning = HTTPField.Name("Warning")!
 }
 
 /// Token stream and start time of a streaming decode. On the batched lane the request is already in
@@ -926,11 +978,12 @@ private func handleStreamingRequest(
 
     return Response(
         status: .ok,
-        headers: [
-            .contentType: "text/event-stream",
-            .init("Cache-Control")!: "no-cache",
-            .init("Connection")!: "keep-alive",
-        ],
+        headers: headers(
+            [
+                .contentType: "text/event-stream",
+                .init("Cache-Control")!: "no-cache",
+                .init("Connection")!: "keep-alive",
+            ], warnings: responseWarnings(chatRequest, state: state)),
         body: responseBody
     )
 }

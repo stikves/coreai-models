@@ -17,13 +17,50 @@ struct ConstrainedReplyReasoningTests {
     private static let thinking = ThinkTagParser.Format.tagPair(open: "<think>", close: "</think>")
     private static let json = #"{"city": "Paris"}"#
 
+    private static let canTurnOff = ReasoningControls(canTurnOff: true, hasLevels: false)
+    /// Muse Glimmer's templates: levels, no off switch.
+    private static let levelsOnly = ReasoningControls(canTurnOff: false, hasLevels: true)
+
+    private func effort(_ requested: String?, schema: Bool, _ controls: ReasoningControls = canTurnOff) -> String? {
+        promptReasoning(requested: requested, hasOutputSchema: schema, controls: controls).effort
+    }
+
     @Test("A constrained reply's prompt turns thinking off; a free reply's keeps the requested effort")
     func promptEffort() {
-        #expect(promptReasoningEffort("high", hasOutputSchema: true) == ReasoningEffort.none)
-        #expect(promptReasoningEffort(nil, hasOutputSchema: true) == ReasoningEffort.none)
-        #expect(promptReasoningEffort("none", hasOutputSchema: true) == "none")
-        #expect(promptReasoningEffort("high", hasOutputSchema: false) == "high")
-        #expect(promptReasoningEffort(nil, hasOutputSchema: false) == nil)
+        #expect(effort("high", schema: true) == ReasoningEffort.none)
+        #expect(effort(nil, schema: true) == ReasoningEffort.none)
+        #expect(effort("none", schema: true) == "none")
+        #expect(effort("high", schema: false) == "high")
+        #expect(effort(nil, schema: false) == nil)
+    }
+
+    @Test("A template with no off switch gets its lowest level for none, with a warning when asked for")
+    func noOffSwitch() {
+        #expect(effort("none", schema: false, Self.levelsOnly) == "low")
+        #expect(effort("high", schema: true, Self.levelsOnly) == "low")
+        #expect(effort(nil, schema: true, Self.levelsOnly) == "low")
+        #expect(effort("high", schema: false, Self.levelsOnly) == "high")
+        #expect(effort(nil, schema: false, Self.levelsOnly) == nil)
+
+        func warnings(_ requested: String?, schema: Bool) -> [String] {
+            promptReasoning(requested: requested, hasOutputSchema: schema, controls: Self.levelsOnly).warnings
+        }
+        let none = "reasoning_effort none: this model's chat template cannot turn reasoning off; using low"
+        #expect(warnings("none", schema: false) == [none])
+        #expect(
+            warnings("high", schema: true) == [
+                "reasoning_effort high ignored: a reply constrained to a JSON schema cannot reason", none,
+            ])
+        #expect(warnings(nil, schema: true).isEmpty)
+        #expect(warnings("high", schema: false).isEmpty)
+        #expect(promptReasoning(requested: "none", hasOutputSchema: false, controls: Self.canTurnOff).warnings.isEmpty)
+    }
+
+    @Test("Each warning is a quoted 299 Warning header")
+    func warningHeaders() {
+        let fields = headers([.contentType: "application/json"], warnings: [#"a "b" \ c"#, "d"])
+        #expect(fields[values: .warning] == [#"299 - "a \"b\" \\ c""#, #"299 - "d""#])
+        #expect(fields[.contentType] == "application/json")
     }
 
     @Test("A response_format reply is its JSON, even when the prompt opened a reasoning block")

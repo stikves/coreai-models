@@ -244,6 +244,7 @@ struct ToolCallDialectTests {
             using: tok,
             reasoningEffort: "high")
         #expect((tok.capturedAdditionalContext?["reasoning_effort"] as? String) == "high")
+        #expect((tok.capturedAdditionalContext?["reasoning_strength"] as? String) == "high")
         #expect((tok.capturedAdditionalContext?["enable_thinking"] as? Bool) == true)
     }
 
