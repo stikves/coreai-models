@@ -845,6 +845,21 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         target.copyRowPrefix(from: source, toRow: row, count: count)
     }
 
+    /// The batched lane holds no conv or recurrent state (``requireRowWritableCache(_:)`` refuses it), so
+    /// the KV cache is all there is to clear. A session that does hold such state throws rather than
+    /// leave it behind.
+    func clearRow(_ row: Int, session: GenerationSessionState) throws {
+        guard session.additionalStates == nil else {
+            throw InferenceRuntimeError.invalidState(
+                "clearRow cannot clear one row of additional (conv/recurrent/sliding) states")
+        }
+        guard let cache = session.kvCache as? GrowingNDArrayState else {
+            throw InferenceRuntimeError.invalidState(
+                "clearRow requires an NDArray-backed (GrowingNDArrayState) KV cache")
+        }
+        cache.zeroRow(row)
+    }
+
     /// Run one prefill chunk on the prefill graph: KV cache writes only, no logits.
     private func encodePrefillChunk(
         _ tokens: ArraySlice<Int32>, using prefillFn: InferenceFunction,
@@ -1425,6 +1440,7 @@ extension CoreAISequentialEngine.GenerationSequence {
                 maxContextLength: engine.config.maxContextLength,
                 stopReasonStore: stopReasonStore,
                 generationToken: generationToken,
+                onInvalidRow: { [engine, sessionState] in engine.internalReset(to: 0, sessionState: sessionState) },
                 release: { [sessionState] in sessionState.tokenBox.clearIfActive(generationToken) }
             )
         }

@@ -55,8 +55,8 @@ enum SchedulerKVStep {
     case logits([LogitsScalarType])
     /// The row has no positions left, so its request finishes as if it had reached `maxTokens`.
     case rowFull
-    /// The row's logits are refused (see ``LogitRowFiniteness``). Its request fails with this error; other rows
-    /// are unaffected.
+    /// The row's logits are refused (see ``LogitRowFiniteness``). Its request fails with this error, and the
+    /// KV has already cleared the row; other rows are unaffected.
     case invalidLogits(InferenceRuntimeError)
 }
 
@@ -71,7 +71,9 @@ enum SchedulerKVStep {
 /// A decode step is a single ``BatchedDecodeStep/decodeBatch(tokensPerRow:startPositions:session:)``
 /// over all rows, each at its own position. Rows that are free or still prefilling get token 0 at
 /// position 0, and their logits are discarded. A row whose next token would go past `maxPositions`
-/// reports ``SchedulerKVStep/rowFull``.
+/// reports ``SchedulerKVStep/rowFull``. A row whose logits are refused is zeroed with
+/// ``BatchedDecodeStep/clearRow(_:session:)`` and reports ``SchedulerKVStep/invalidLogits(_:)``. When the step
+/// itself throws, every row is zeroed before the error is rethrown.
 final class ContiguousSchedulerKV: SchedulerKV, @unchecked Sendable {
     let step: any BatchedDecodeStep
     let session: GenerationSessionState
@@ -157,17 +159,40 @@ final class ContiguousSchedulerKV: SchedulerKV, @unchecked Sendable {
         }
         var steps = [SchedulerKVStep](repeating: .rowFull, count: rows.count)
         guard !carried.isEmpty else { return steps }
-        let logits = try await step.decodeBatch(tokensPerRow: tokens, startPositions: cursors, session: session)
-        // Checked per row: a refused row ends only its own request.
-        for index in carried {
-            let row = rows[index].row
-            if let failure = LogitRowFiniteness.failure(in: logits[row], position: rows[index].cursor) {
-                steps[index] = .invalidLogits(failure)
-            } else {
-                steps[index] = .logits(logits[row])
+        do {
+            let logits = try await step.decodeBatch(tokensPerRow: tokens, startPositions: cursors, session: session)
+            // Checked per row: a refused row ends only its own request.
+            for index in carried {
+                let row = rows[index].row
+                if let failure = LogitRowFiniteness.failure(in: logits[row], position: rows[index].cursor) {
+                    // The forward pass already wrote this row. Zero it, or the next request on the row reads it.
+                    try step.clearRow(row, session: session)
+                    steps[index] = .invalidLogits(failure)
+                } else {
+                    steps[index] = .logits(logits[row])
+                }
             }
+        } catch {
+            // The scheduler fails every request on a thrown step. The forward pass may already have written
+            // every row, free rows included, so zero them all before the rows are handed out again.
+            clearEveryRow(after: error)
+            throw error
         }
         return steps
+    }
+
+    /// Zero-fills every row after a decode step threw. A row that can't be cleared is logged; the step's
+    /// own error is the one reported.
+    private func clearEveryRow(after error: Error) {
+        for row in 0..<rowCount {
+            do {
+                try step.clearRow(row, session: session)
+            } catch let clearError {
+                CLILogger.log(
+                    "could not clear row \(row) after a failed decode step (\(error)): \(clearError)",
+                    component: "BatchScheduler")
+            }
+        }
     }
 
     func retire(row: Int) {

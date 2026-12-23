@@ -239,7 +239,9 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
 
                 self.planSnapshots(for: input)
 
-                async let forwarding: Void = {
+                // Returns the error the token stream ended with, if any. The request rethrows it, so the session
+                // starts over.
+                async let forwarding: (any Error)? = { () async -> (any Error)? in
                     do {
                         for try await token in tokenStream {
                             self.history.append(token)
@@ -249,8 +251,10 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
                                 break
                             }
                         }
+                        return nil
                     } catch {
                         outputContinuation.finish(throwing: error)
+                        return error
                     }
                 }()
 
@@ -271,7 +275,9 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
                 )
 
                 tokenContinuation.finish()
-                await forwarding
+                // Any stream error (a refused row, a failed GPU command buffer, an out-of-vocabulary token) ends
+                // the request through the catch below, which starts the session over.
+                if let streamError = await forwarding { throw streamError }
                 stopReasonStore.setIfUnset(.maxTokens)
                 outputContinuation.finish()
                 // With the reply out, so the client doesn't wait: a server stopped before its next
@@ -354,7 +360,8 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
                 }
             }
             await self.publishHistory()
-            self.engine.reset()
+            // The reset zeroes the KV buffers, so wait for the previous request's in-flight GPU work first.
+            await self.engine.resetWhenIdle()
             self.history.clear()
             self.forgetPublished(beyond: 0)
             do {
@@ -2122,6 +2129,12 @@ struct EngineImpl: ~Copyable {
 
     mutating func reset() {
         let span = InstrumentsProfiler.beginReset(engine: "CoreAI-Pipelined")
+        // Zero the rows this session wrote, as the sequential and static resets do: a refused step's forward
+        // pass may have written past the cursor, and a follow-up request must not read it.
+        let written = min(processedTokenCount, kvCache.currentCapacity)
+        let sequenceDim = KVCacheFactory.detectSequenceDim(shape: kvCache.keyBinding.shape)
+        kvCache.keyBinding.zeroLeadingPositions(written, sequenceDim: sequenceDim)
+        kvCache.valueBinding.zeroLeadingPositions(written, sequenceDim: sequenceDim)
         processedTokenCount = 0
         step = 0
         cachedSampler = nil

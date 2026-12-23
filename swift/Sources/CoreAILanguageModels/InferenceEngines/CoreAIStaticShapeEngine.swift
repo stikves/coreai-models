@@ -664,6 +664,7 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
         var logitBuffer = try await forwardLastLogits(inputTokens: inputTokens)
         // A refused row is never sampled, as in the other decode paths.
         if let failure = LogitRowFiniteness.failure(in: logitBuffer, position: inputTokens.count - 1) {
+            restartAfterNonFiniteRow()
             throw failure
         }
 
@@ -940,7 +941,12 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
                         }
                     }
                 }
-                if let refused { throw refused }
+                if let refused {
+                    // The forward already wrote the states, past the cursor too, where chunked-flash
+                    // attention reads them; the cursor and history have not moved.
+                    restartAfterNonFiniteRow()
+                    throw refused
+                }
             }
 
             // The hidden states of the captured positions, in the order the rows above were taken.
@@ -1309,6 +1315,15 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
         return canRewind(target) ? target : 0
     }
 
+    /// Starts the session over at position 0 after a forward pass produced a non-finite row. That pass
+    /// already wrote the KV cache and recurrent states, so without this a follow-up request would reuse
+    /// them as a cached prefix. The sequential and pipelined engines reset the same way.
+    func restartAfterNonFiniteRow() {
+        pendingImageEmbeddings = nil
+        imageTokenPositions = []
+        rewind(to: 0)
+    }
+
     /// Moves the cursor back to `position`. The one path every restart and rewind goes
     /// through, so a restart always zeroes the states.
     private func rewind(to position: Int) {
@@ -1399,6 +1414,7 @@ extension StaticShapeEngine.GenerationSequence {
                 maxContextLength: engine.config.maxContextLength,
                 stopReasonStore: stopReasonStore,
                 generationToken: generationToken,
+                onInvalidRow: { [engine] in engine.restartAfterNonFiniteRow() },
                 release: { [engine] in engine.clearTokenIfActive(generationToken) }
             )
         }

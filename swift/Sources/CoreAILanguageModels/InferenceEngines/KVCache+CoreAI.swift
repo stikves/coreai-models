@@ -80,6 +80,21 @@ protocol CoreAIKVCache {
     ) throws -> (oldKeyBuffer: MTLBuffer, oldValueBuffer: MTLBuffer)?
 }
 
+extension TensorBinding {
+    /// Zero-fills the first `count` positions along `sequenceDim` of this cache buffer. The buffer is C-order
+    /// (as the caches allocate it), so each leading block's first positions are contiguous.
+    func zeroLeadingPositions(_ count: Int, sequenceDim: Int) {
+        guard count > 0, let width = stateElementByteWidth(scalarType) else { return }
+        let inner = shape[(sequenceDim + 1)...].reduce(1, *) * width
+        let blockBytes = shape[sequenceDim] * inner
+        let zeroBytes = min(count, shape[sequenceDim]) * inner
+        let contents = metalBuffer.contents()
+        for block in 0..<shape[..<sequenceDim].reduce(1, *) {
+            memset(contents + block * blockBytes, 0, zeroBytes)
+        }
+    }
+}
+
 // MARK: - CoreAIKVCache Factory
 
 /// Factory for creating KV cache instances based on strategy.

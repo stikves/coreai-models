@@ -51,6 +51,12 @@ protocol BatchedDecodeStep {
         _ row: Int, from scratch: GenerationSessionState, count: Int, session: GenerationSessionState
     ) throws
 
+    /// Zero-fills every position of row `row` of `session`'s KV cache, leaving the other rows untouched.
+    /// Called after the row's logits came back non-finite: that forward pass already wrote the row, and
+    /// the next request on it would otherwise attend to those entries, past its own prompt too, since
+    /// a masked NaN still poisons the softmax.
+    func clearRow(_ row: Int, session: GenerationSessionState) throws
+
     /// Runs `tokensPerRow` (`[N][q]`, every row at `startPosition`) and returns the logits at every
     /// position, flat row-major `[N, q, vocab]`.
     func allPositionLogits(

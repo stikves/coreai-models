@@ -108,6 +108,8 @@ private final class CountUpDecodeStep: BatchedDecodeStep, @unchecked Sendable {
         _ row: Int, from scratch: GenerationSessionState, count: Int, session: GenerationSessionState
     ) throws {}
 
+    func clearRow(_ row: Int, session: GenerationSessionState) throws {}
+
     func decodeBatch(
         tokensPerRow: [[Int32]], startPositions: [Int], session: GenerationSessionState
     ) async throws -> [[LogitsScalarType]] {
@@ -171,6 +173,8 @@ private final class GatedDecodeStep: BatchedDecodeStep, @unchecked Sendable {
     func commitRow(
         _ row: Int, from scratch: GenerationSessionState, count: Int, session: GenerationSessionState
     ) throws {}
+
+    func clearRow(_ row: Int, session: GenerationSessionState) throws {}
 
     func allPositionLogits(
         tokensPerRow: [[Int32]], startPosition: Int, session: GenerationSessionState

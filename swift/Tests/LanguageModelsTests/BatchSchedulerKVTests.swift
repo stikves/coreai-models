@@ -243,6 +243,10 @@ struct BatchSchedulerKVTests {
         ) throws {
             calls.withLock { $0.append("commit \(row) \(count)") }
         }
+
+        func clearRow(_ row: Int, session: GenerationSessionState) throws {
+            calls.withLock { $0.append("clear \(row)") }
+        }
     }
 
     private func contiguousScheduler(_ step: ChunkingStep, rows: Int, chunk: Int = 2, maxPositions: Int = .max)
@@ -325,6 +329,180 @@ struct BatchSchedulerKVTests {
             return
         }
         #expect(logits == Self.oneHot(8))
+    }
+
+    /// A count-up `BatchedDecodeStep` that models what a NaN leaves in a row: decoding `poison` puts a
+    /// NaN in its row's KV, and a row holding one gives all-NaN logits from then on, whatever it
+    /// decodes. A commit overwrites only the prompt's positions, so only `clearRow` takes the NaN out.
+    /// Decoding `failing` models a step that throws after writing: every row gets a NaN, then it throws.
+    final class PoisoningStep: BatchedDecodeStep, @unchecked Sendable {
+        struct StepFailed: Error {}
+        static let poison: Int32 = 60
+        static let failing: Int32 = 61
+        let maxBatchCapacity: Int
+        /// Every logit of a poisoned row: NaN, or 0 for a row a failed GPU step left unwritten.
+        let poisonValue: LogitsScalarType
+        private let state = Mutex((poisoned: Set<Int>(), cleared: [Int]()))
+        /// Rows passed to `clearRow`, in call order.
+        var cleared: [Int] { state.withLock { $0.cleared } }
+
+        init(capacity: Int, poisonValue: LogitsScalarType = .nan) {
+            self.maxBatchCapacity = capacity
+            self.poisonValue = poisonValue
+        }
+
+        func decodeBatch(
+            tokensPerRow: [[Int32]], startPositions: [Int], session: GenerationSessionState
+        ) async throws -> [[LogitsScalarType]] {
+            try state.withLock { state in
+                if tokensPerRow.contains([Self.failing]) {
+                    state.poisoned.formUnion(tokensPerRow.indices)
+                    throw StepFailed()
+                }
+                return tokensPerRow.enumerated().map { row, tokens in
+                    if tokens[0] == Self.poison { state.poisoned.insert(row) }
+                    guard !state.poisoned.contains(row) else {
+                        return [LogitsScalarType](repeating: self.poisonValue, count: 64)
+                    }
+                    return BatchSchedulerKVTests.oneHot((tokens[0] + 1) % 64)
+                }
+            }
+        }
+
+        func allPositionLogits(
+            tokensPerRow: [[Int32]], startPosition: Int, session: GenerationSessionState
+        ) async throws -> [LogitsScalarType] { [] }
+
+        func makeSessionState(batchSize: Int) throws -> GenerationSessionState {
+            GenerationSessionState(
+                kvCache: MockStateHandler(names: ["k"], shape: [1, 1, 1, 1, 1]),
+                additionalStates: nil, hasNonTruncatableStates: false)
+        }
+
+        func prefillPiece(_ tokens: ArraySlice<Int32>, scratch: GenerationSessionState) async throws {}
+
+        func commitRow(
+            _ row: Int, from scratch: GenerationSessionState, count: Int, session: GenerationSessionState
+        ) throws {}
+
+        func clearRow(_ row: Int, session: GenerationSessionState) throws {
+            state.withLock {
+                $0.poisoned.remove(row)
+                $0.cleared.append(row)
+            }
+        }
+    }
+
+    @Test("A NaN row fails only its request and is cleared, so the next request on the row starts clean")
+    func nonFiniteRowIsCleared() async throws {
+        let step = PoisoningStep(capacity: 2)
+        let scheduler = BatchScheduler(
+            decodeStep: step, session: try step.makeSessionState(batchSize: 2), maxConcurrent: 2)
+        let failing = try scheduler.submit(Self.request([1, PoisoningStep.poison], maxTokens: 4))
+        let healthy = try scheduler.submit(Self.request([10], maxTokens: 4))
+        do {
+            for try await _ in failing {}
+            Issue.record("the request on the NaN row finished without an error")
+        } catch InferenceRuntimeError.invalidLogits(_, .nan) {
+        } catch {
+            Issue.record("expected invalidLogits(.nan), got \(error)")
+        }
+        var tokens: [Int32] = []
+        for try await event in healthy {
+            if case .token(let token, _) = event { tokens.append(token) }
+        }
+        #expect(tokens == [11, 12, 13, 14])
+        // Only the failed row is cleared; the other row keeps decoding from its own state.
+        #expect(step.cleared == [0])
+        #expect(scheduler.occupancy == (0, 0))
+        // Both rows are free, so the next request takes row 0, the one that held the NaN.
+        let next = try await scheduler.run([Self.request([20, 21], maxTokens: 3)])[0]
+        #expect(next.tokens == [22, 23, 24])
+        #expect(step.cleared == [0])
+    }
+
+    @Test("A zero row (a failed GPU step leaves it unwritten) fails only its request as unwritten")
+    func unwrittenRowIsCleared() async throws {
+        let step = PoisoningStep(capacity: 2, poisonValue: 0)
+        let scheduler = BatchScheduler(
+            decodeStep: step, session: try step.makeSessionState(batchSize: 2), maxConcurrent: 2)
+        let failing = try scheduler.submit(Self.request([1, PoisoningStep.poison], maxTokens: 4))
+        let healthy = try scheduler.submit(Self.request([10], maxTokens: 4))
+        do {
+            for try await _ in failing {}
+            Issue.record("the request on the zero row finished without an error")
+        } catch InferenceRuntimeError.invalidLogits(_, .unwritten) {
+        } catch {
+            Issue.record("expected invalidLogits(.unwritten), got \(error)")
+        }
+        var tokens: [Int32] = []
+        for try await event in healthy {
+            if case .token(let token, _) = event { tokens.append(token) }
+        }
+        #expect(tokens == [11, 12, 13, 14])
+        #expect(step.cleared == [0])
+    }
+
+    @Test("A contiguous KV clears a NaN row before reporting it, and leaves finite rows alone")
+    func contiguousKVClearsNaNRow() async throws {
+        let step = PoisoningStep(capacity: 2)
+        let kv = ContiguousSchedulerKV(
+            step: step, session: try step.makeSessionState(batchSize: 2), rows: 2, prefillChunk: 2,
+            idlePrefillChunk: 2)
+        try kv.reserve(row: 0, prompt: [7])
+        try kv.reserve(row: 1, prompt: [8])
+        let clean = try await kv.decode([
+            SchedulerKVRow(row: 0, token: 7, cursor: 0), SchedulerKVRow(row: 1, token: 8, cursor: 0),
+        ])
+        #expect(clean.allSatisfy { if case .logits = $0 { true } else { false } })
+        #expect(step.cleared.isEmpty)
+
+        let steps = try await kv.decode([
+            SchedulerKVRow(row: 0, token: 8, cursor: 1),
+            SchedulerKVRow(row: 1, token: PoisoningStep.poison, cursor: 1),
+        ])
+        guard case .logits(let logits) = steps[0], case .invalidLogits = steps[1] else {
+            Issue.record("expected logits for row 0 and invalidLogits for row 1, got \(steps)")
+            return
+        }
+        #expect(logits == Self.oneHot(9))
+        #expect(step.cleared == [1])
+    }
+
+    @Test("A decode step that throws fails every request and clears every row, so the next request starts clean")
+    func failedStepClearsEveryRow() async throws {
+        let step = PoisoningStep(capacity: 3)
+        let scheduler = BatchScheduler(
+            decodeStep: step, session: try step.makeSessionState(batchSize: 3), maxConcurrent: 3)
+        // Rows 0 and 1 decode in the failing step; row 2 is free, but the step writes it too.
+        let streams = try [[PoisoningStep.failing], [Int32(10)]].map {
+            try scheduler.submit(Self.request($0, maxTokens: 4))
+        }
+        for stream in streams {
+            await #expect(throws: PoisoningStep.StepFailed.self) {
+                for try await _ in stream {}
+            }
+        }
+        #expect(step.cleared.sorted() == [0, 1, 2])
+        #expect(scheduler.occupancy == (0, 0))
+        // Every row held a NaN after the failed step; a clean reply means the rows were cleared.
+        let next = try await scheduler.run([
+            Self.request([20, 21], maxTokens: 3), Self.request([30], maxTokens: 2), Self.request([40], maxTokens: 2),
+        ])
+        #expect(next.map(\.tokens) == [[22, 23, 24], [31, 32], [41, 42]])
+    }
+
+    @Test("A contiguous KV clears every row when the forward pass throws, then rethrows its error")
+    func contiguousKVClearsEveryRowOnAFailedStep() async throws {
+        let step = PoisoningStep(capacity: 2)
+        let kv = ContiguousSchedulerKV(
+            step: step, session: try step.makeSessionState(batchSize: 2), rows: 2, prefillChunk: 2,
+            idlePrefillChunk: 2)
+        try kv.reserve(row: 0, prompt: [PoisoningStep.failing])
+        await #expect(throws: PoisoningStep.StepFailed.self) {
+            _ = try await kv.decode([SchedulerKVRow(row: 0, token: PoisoningStep.failing, cursor: 0)])
+        }
+        #expect(step.cleared == [0, 1])
     }
 
     @Test("A contiguous row past its positions ends as maxTokens")

@@ -5,6 +5,8 @@
 
 import CoreAI
 import Foundation
+import Metal
+import TestUtilities
 import Testing
 
 @testable import CoreAILanguageModels
@@ -495,5 +497,52 @@ struct RowCopyTests {
             sequenceDimIndex: seq, batchDimIndex: b, count: 3)
 
         #expect(bytes(destination) == want)
+    }
+
+    @Test(
+        "zeroRow zero-fills every slot of one row and leaves the other rows untouched",
+        arguments: [NDArray.ScalarType.float16, .float32, .int8], RowCopyLayout.allCases)
+    func zeroRow(_ type: NDArray.ScalarType, _ layout: RowCopyLayout) {
+        let shape = layout.shape(batch: 3, seq: 6)
+        var array = countingArray(shape, type)
+        var zero = NDArray(shape: shape, scalarType: type)
+        zeroFillNDArray(&zero)
+        let b = layout.batchDimIndex
+        // Row 1 takes the zero array's bytes; everything else keeps its own.
+        let want = expected(destination: array, from: zero) { index in index[b] == 1 ? index : nil }
+
+        GrowingNDArrayState.zeroRow(
+            in: &array, sequenceDimIndex: layout.sequenceDimIndex, batchDimIndex: b, row: 1)
+
+        #expect(bytes(array) == want)
+    }
+
+    @Test(
+        "zeroLeadingPositions clears the first positions of every block of a cache buffer and keeps the rest",
+        .enabled(if: !CIEnvironment.isVM))
+    func zeroLeadingPositions() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        // A float16 cache [L, H, S, D]: six blocks of five positions, each entry four wide.
+        let shape = [2, 3, 5, 4]
+        let count = shape.reduce(1, *)
+        let buffer = try #require(device.makeBuffer(length: count * 2, options: .storageModeShared))
+        let values = buffer.contents().assumingMemoryBound(to: UInt16.self)
+        let one = Float16(1).bitPattern
+        for i in 0..<count { values[i] = one }
+
+        let binding = TensorBinding(
+            metalBuffer: buffer, shape: shape, strides: [60, 20, 4, 1], scalarType: .float16)
+        binding.zeroLeadingPositions(2, sequenceDim: 2)
+
+        var wrong = 0
+        for block in 0..<6 {
+            for position in 0..<5 {
+                for entry in 0..<4 {
+                    let want = position < 2 ? UInt16(0) : one
+                    if values[(block * 5 + position) * 4 + entry] != want { wrong += 1 }
+                }
+            }
+        }
+        #expect(wrong == 0)
     }
 }

@@ -227,7 +227,7 @@ package final class BatchScheduler: RequestSink, @unchecked Sendable {
     ///    emit or retire each of them.
     ///
     /// If a decode step throws, every active row, queued request and queued scoring job fails with
-    /// that error, and every row is released back to the KV.
+    /// that error, and every row is released back to the KV, which has already cleared them.
     private func pump() async {
         var active: [ActiveRow?] = Array(repeating: nil, count: maxConcurrent)
         // Prefill chunks and decode steps alternate so that neither starves the other.
@@ -298,7 +298,7 @@ package final class BatchScheduler: RequestSink, @unchecked Sendable {
                         active[slot]!.continuation.yield(.finished(.maxTokens))
                         retire(slot, active: &active)
                     case .invalidLogits(let error):
-                        // Only this request fails; the failure was logged where the row was checked.
+                        // Only this request fails; the failure was logged, and the row cleared, by the KV.
                         retire(slot, active: &active, throwing: error)
                     }
                 }

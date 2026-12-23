@@ -329,6 +329,34 @@ public final class GrowingNDArrayState: SyncStateHandler, RegionCopyable {
             }
         }
     }
+
+    /// Zero-fills every slot of batch row `row` in every state array, leaving the other rows untouched.
+    /// The batched lane clears a row this way after its request fails on an invalid logits row, so the
+    /// next request on the row does not attend to what that forward pass wrote.
+    func zeroRow(_ row: Int) {
+        for name in stateNames {
+            Self.zeroRow(
+                in: &arrays[name]!, sequenceDimIndex: sequenceDimIndex, batchDimIndex: batchDimIndex, row: row)
+        }
+    }
+
+    /// Array-level form of `zeroRow(_:)`. The batch axis can be at any index, for example 1 in
+    /// `[G, B, H, seq, D]`. Dense layout, as `copyRowPrefix` assumes.
+    static func zeroRow(in array: inout NDArray, sequenceDimIndex: Int, batchDimIndex: Int, row: Int) {
+        let shape = array.shape
+        guard !shape.isEmpty else { return }
+        let bases = blockBases(
+            shape: shape, batchDimIndex: batchDimIndex, sequenceDimIndex: sequenceDimIndex, row: row)
+        guard let width = stateElementByteWidth(array.scalarType) else {
+            preconditionFailure("Packed sub-byte scalar type for row zero-fill: \(array.scalarType)")
+        }
+        let blockBytes = shape[sequenceDimIndex...].reduce(1, *) * width
+        array.mutableRawView().withUnsafeMutableBytes { raw, _, _ in
+            for base in bases {
+                raw.advanced(by: base * width).initializeMemory(as: UInt8.self, repeating: 0, count: blockBytes)
+            }
+        }
+    }
 }
 
 // MARK: - Shared Utilities

@@ -31,10 +31,13 @@ struct DecodeLoop {
     private let samplingConfiguration: SamplingConfiguration
     private let logitSoftcap: Double?
     private let generationToken: GenerationToken
+    private let onInvalidRow: () -> Void
     private let release: () -> Void
 
-    /// - Parameter release: Clears the engine's active generation token. Called once, when
-    ///   generation finishes.
+    /// - Parameters:
+    ///   - onInvalidRow: Starts the engine's session over. Called when a sampled row is refused, before
+    ///     `release`, so the session is reset while the engine is still held.
+    ///   - release: Clears the engine's active generation token. Called once, when generation finishes.
     init(
         input: [Int32],
         samplingConfiguration: SamplingConfiguration,
@@ -43,6 +46,7 @@ struct DecodeLoop {
         maxContextLength: Int,
         stopReasonStore: StopReasonStore,
         generationToken: GenerationToken,
+        onInvalidRow: @escaping () -> Void,
         release: @escaping () -> Void
     ) {
         self.inputTokens = input
@@ -60,6 +64,7 @@ struct DecodeLoop {
         self.logitSoftcap = samplingPolicy.logitSoftcap
         self.stopReasonStore = stopReasonStore
         self.generationToken = generationToken
+        self.onInvalidRow = onInvalidRow
         self.release = release
     }
 
@@ -102,6 +107,7 @@ struct DecodeLoop {
             if forcedContinuation == nil,
                 let failure = LogitRowFiniteness.failure(in: logitBuffer, position: inputTokens.count - 1)
             {
+                onInvalidRow()
                 throw failure
             }
 

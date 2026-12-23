@@ -54,6 +54,7 @@ struct DecodeLoopTests {
             maxContextLength: 16,
             stopReasonStore: StopReasonStore(),
             generationToken: GenerationToken(),
+            onInvalidRow: {},
             release: {}
         )
         let output = try #require(try await loop.decodeStep { _ in raw })
@@ -63,11 +64,17 @@ struct DecodeLoopTests {
         #expect(output.tokenId == 1)
     }
 
+    /// The order in which a run's reset hook and token release were called.
+    private final class Events: @unchecked Sendable {
+        var log: [String] = []
+    }
+
     /// Runs `steps` decode steps over a `vocab`-wide model whose row at `nanStep` is poisoned: a NaN, or
     /// all `poison` (as a failed GPU step leaves it). Returns the steps that completed and the error that
-    /// stopped the loop, if any.
+    /// stopped the loop, if any. `events` records the reset hook and the release.
     private static func runSteps(
-        steps: Int, nanStep: Int, vocab: Int, forced: [Int32]?, poison: LogitsScalarType = .nan
+        steps: Int, nanStep: Int, vocab: Int, forced: [Int32]?, poison: LogitsScalarType = .nan,
+        events: Events = Events()
     ) async -> (completed: [InferenceOutput], error: Error?) {
         var loop = DecodeLoop(
             input: [3],
@@ -78,7 +85,8 @@ struct DecodeLoopTests {
             maxContextLength: 8_192,
             stopReasonStore: StopReasonStore(),
             generationToken: GenerationToken(),
-            release: {}
+            onInvalidRow: { events.log.append("reset") },
+            release: { events.log.append("release") }
         )
         var completed: [InferenceOutput] = []
         do {
@@ -116,8 +124,11 @@ struct DecodeLoopTests {
         let forced = (0..<steps).map { Int32($0 % vocab) }
 
         // Forced: every step completes and hands its row back, the NaN one included, with the forced token.
-        let scored = await Self.runSteps(steps: steps, nanStep: nanStep, vocab: vocab, forced: forced)
+        let scoredEvents = Events()
+        let scored = await Self.runSteps(
+            steps: steps, nanStep: nanStep, vocab: vocab, forced: forced, events: scoredEvents)
         #expect(scored.error == nil)
+        #expect(scoredEvents.log == ["release"])  // the run ends at maxTokens; no reset
         #expect(scored.completed.count == steps)
         #expect(scored.completed.map(\.tokenId) == forced)
         let nanRow = try #require(scored.completed[nanStep].logits)
@@ -128,8 +139,12 @@ struct DecodeLoopTests {
         #expect(rowsWithNaN == [nanStep])
 
         // Sampled: the same row stops the loop at its position, and no token is chosen from it.
-        let sampled = await Self.runSteps(steps: steps, nanStep: nanStep, vocab: vocab, forced: nil)
+        let sampledEvents = Events()
+        let sampled = await Self.runSteps(
+            steps: steps, nanStep: nanStep, vocab: vocab, forced: nil, events: sampledEvents)
         #expect(sampled.completed.count == nanStep)
+        // The engine's reset runs before the release, while the engine is still held.
+        #expect(sampledEvents.log == ["reset", "release"])
         if case .some(InferenceRuntimeError.invalidLogits(let position, let reason)) = sampled.error {
             #expect(position == nanStep)
             #expect(reason == .nan)
@@ -143,8 +158,11 @@ struct DecodeLoopTests {
         let steps = 2_500
         let zeroStep = 2_100
         let vocab = 8
-        let sampled = await Self.runSteps(steps: steps, nanStep: zeroStep, vocab: vocab, forced: nil, poison: 0)
+        let zeroEvents = Events()
+        let sampled = await Self.runSteps(
+            steps: steps, nanStep: zeroStep, vocab: vocab, forced: nil, poison: 0, events: zeroEvents)
         #expect(sampled.completed.count == zeroStep)
+        #expect(zeroEvents.log == ["reset", "release"])
         if case .some(InferenceRuntimeError.invalidLogits(let position, let reason)) = sampled.error {
             #expect(position == zeroStep)
             #expect(reason == .unwritten)
@@ -156,5 +174,14 @@ struct DecodeLoopTests {
         let scored = await Self.runSteps(steps: steps, nanStep: zeroStep, vocab: vocab, forced: forced, poison: 0)
         #expect(scored.error == nil)
         #expect(scored.completed.count == steps)
+    }
+
+    @Test("a run whose rows are all valid never calls the reset hook")
+    func validRowsDoNotReset() async {
+        let events = Events()
+        let run = await Self.runSteps(steps: 50, nanStep: 99, vocab: 8, forced: nil, events: events)
+        #expect(run.error == nil)
+        #expect(run.completed.count == 50)
+        #expect(events.log == ["release"])
     }
 }
