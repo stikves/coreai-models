@@ -73,11 +73,16 @@ extension LLMRunner {
                     "prompt \(requests.count) is \(tokens.count) tokens, which fills the model's "
                         + "\(engine.config.maxContextLength)-token context")
             }
+            if let problem = ContextBudget.problem(
+                promptTokens: tokens.count, maxTokens: maxTokens, contextLength: engine.config.maxContextLength)
+            {
+                throw ValidationError("prompt \(requests.count): " + problem)
+            }
             promptTokenTotal += tokens.count
             requests.append(
                 BatchRequest(
                     promptTokens: tokens.map { Int32($0) }, sampling: samplingConfiguration,
-                    eosTokenIds: eosTokenIds, maxTokens: Swift.min(maxTokens, room),
+                    eosTokenIds: eosTokenIds, maxTokens: maxTokens,
                     stopSequences: stopSequences, decodeStopText: decodeStopText))
         }
 

@@ -884,8 +884,8 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
         let contextLength = min(
             targetEngine.config.maxContextLength, draftEngine?.config.maxContextLength ?? .max)
-        if let problem = SpeculativeDecodingOptions.promptLengthProblem(
-            promptTokens: promptTokensForGen.count, contextLength: contextLength)
+        if let problem = ContextBudget.problem(
+            promptTokens: promptTokensForGen.count, maxTokens: maxTokens, contextLength: contextLength)
         {
             throw ValidationError(problem)
         }
@@ -1309,14 +1309,22 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         // Log tokenizer completion (Jinja template compilation happens during chat template application)
         InstrumentsProfiler.logTokenizerComplete(tokenCount: actualInputTokens)
 
-        // Token calculation (engines handle context validation internally)
+        // Token calculation
         let requiredContextLength = actualInputTokens + maxTokens
 
         CLILogger.log("Token calculation:", component: "Main")
         CLILogger.log("   Input tokens: \(actualInputTokens)", component: "Main")
         CLILogger.log("   Max generation tokens: \(maxTokens)", component: "Main")
         CLILogger.log("   Required context length: \(requiredContextLength)", component: "Main")
-        // Engines will validate context length during inference
+        // Generation stops at the context without an error, so refuse a request that cannot finish. Scoring
+        // (--continuation, --raw-continuation) checks its own lengths; --image and --video check after the
+        // visual tokens are added.
+        if rawScoring == nil, continuation == nil, imagePath == nil, videoPath == nil,
+            let problem = ContextBudget.problem(
+                promptTokens: actualInputTokens, maxTokens: maxTokens, contextLength: bundle.maxContextLength)
+        {
+            throw ValidationError(problem)
+        }
 
         if let rows = batchPrototypeRows {
             try await runBatchPrototype(
@@ -1865,6 +1873,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             tokenizer: tokenizer,
             samplingConfiguration: samplingConfiguration,
             maxTokens: maxTokens,
+            maxContextLength: bundle.maxContextLength,
             additionalEosTokenIds: additionalEosTokenIds,
             displayPrompt: effectivePrompt
         )
@@ -1920,6 +1929,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             tokenizer: tokenizer,
             samplingConfiguration: samplingConfiguration,
             maxTokens: maxTokens,
+            maxContextLength: bundle.maxContextLength,
             additionalEosTokenIds: additionalEosTokenIds,
             displayPrompt: displayPrompt
         )
@@ -1934,12 +1944,18 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         tokenizer: any Tokenizer,
         samplingConfiguration: SamplingConfiguration,
         maxTokens: Int,
+        maxContextLength: Int,
         additionalEosTokenIds: Set<Int32>,
         displayPrompt: String
     ) async throws {
         let vlmTokens = imagePromptTokens(
             displayPrompt, imageTokenCount: embeddedInput.tokenCount,
             imageTokenId: visionConfig.imageTokenId, tokenizer: tokenizer)
+        if let problem = ContextBudget.problem(
+            promptTokens: vlmTokens.count, maxTokens: maxTokens, contextLength: maxContextLength)
+        {
+            throw ValidationError(problem)
+        }
 
         CLILogger.log(
             "VLM prompt: \(vlmTokens.count) tokens (\(embeddedInput.tokenCount) visual placeholders)",

@@ -131,6 +131,11 @@ struct LLMBenchmark: AsyncParsableCommand {
         if bundle.language.latentReasoning != nil, let problem = latentReasoningProblem {
             throw ValidationError(problem)
         }
+        if let problem = ContextBudget.problem(
+            promptTokens: promptTokens, maxTokens: generationTokens, contextLength: bundle.maxContextLength)
+        {
+            throw ValidationError("--prompt-tokens and --generation-tokens: " + problem)
+        }
         let vocabSize = bundle.vocabSize
 
         let modelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.main)
@@ -400,6 +405,14 @@ struct LLMBenchmark: AsyncParsableCommand {
             count += 1
         }
 
+        // No stop tokens: a timed trial generates every token unless something ended it early, and a rate over
+        // fewer tokens than asked is not the rate asked for.
+        if maxTokens == nil, count != generationTokens {
+            throw InferenceRuntimeError.invalidState(
+                "the trial generated \(count) of \(generationTokens) tokens "
+                    + "(stop reason: \(stream.stopReason.map { "\($0)" } ?? "none"))")
+        }
+
         let genTime = seconds(from: genStart, to: .now)
         let promptTps = promptTime > 0 ? Double(prompt.count) / promptTime : 0
         let decodeCount = max(0, count - 1)
@@ -421,6 +434,10 @@ struct LLMBenchmark: AsyncParsableCommand {
         let r = try await engine.lockstepBatchedGenerate(
             promptRows: rows, configs: configs, maxNewTokens: generationTokens, eosTokenIds: [])
         let generatedPerRow = r.tokens.first?.count ?? 0
+        guard generatedPerRow == generationTokens else {
+            throw InferenceRuntimeError.invalidState(
+                "a batched trial generated \(generatedPerRow) of \(generationTokens) tokens per row")
+        }
         let promptTps = r.prefillSeconds > 0 ? Double(batchSize * promptTokens) / r.prefillSeconds : 0
         let genTps = r.decodeSeconds > 0 ? Double(batchSize * generatedPerRow) / r.decodeSeconds : 0
         return TrialResult(promptTps: promptTps, genTps: genTps)
