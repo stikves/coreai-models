@@ -35,7 +35,8 @@ package final class NDArraySessionStore: SessionStateStore {
     }
 
     package func canRewind(from processed: Int, to target: Int, alignment _: Int) -> Bool {
-        if hasNonTruncatableStates && target != 0 && target != processed { return false }
+        // Recurrent state cannot be partly rewound: only a restart at 0, as `reset(to:)` allows.
+        if hasNonTruncatableStates && target != 0 { return false }
         return StateHandlerFactory.ringRewindIsSafe(from: processed, to: target, ringCapacity: ringCapacity)
     }
 
@@ -72,7 +73,7 @@ package final class GenerationSessionState: IdempotentSession {
     package let cursor = SessionCursor()
     package let store: NDArraySessionStore
 
-    // Forwarders, so BatchScheduler, SchedulerKV, BatchScheduler+Scorer and the engine compile unchanged.
+    // Forwarders, so the Sequential engine's call sites compile unchanged.
     var kvCache: any SyncStateHandler { store.kvCache }
     var additionalStates: FixedNDArrayState? { store.additionalStates }
     var hasNonTruncatableStates: Bool { store.hasNonTruncatableStates }
@@ -97,12 +98,12 @@ package final class GenerationSessionState: IdempotentSession {
     /// This session's own input handler, so sessions never share input buffers.
     var inputHandler: (any SyncInputHandler)?
 
-    /// Unchanged signature (test mocks and BatchScheduler tests call it); `ringCapacity` defaults to nil.
+    /// `ringCapacity` is the sliding-window ring's capacity, or nil when the KV cache has no ring.
     init(
         kvCache: any SyncStateHandler,
         additionalStates: FixedNDArrayState?,
         hasNonTruncatableStates: Bool,
-        ringCapacity: Int? = nil
+        ringCapacity: Int?
     ) {
         self.store = NDArraySessionStore(
             kvCache: kvCache, additionalStates: additionalStates,

@@ -53,7 +53,7 @@ struct GenerationSessionStateTests {
             (false, nil, 10, 3, true),
             (true, nil, 10, 3, false),
             (true, nil, 10, 0, true),
-            (true, nil, 10, 10, true),
+            (true, nil, 10, 10, false),
             (false, 2048, 2600, 2100, false),
             (false, 2048, 2000, 1500, true),
             (false, 2048, 3000, 2999, true),
@@ -74,8 +74,8 @@ struct GenerationSessionStateTests {
 /// prior token before installing a new one (see generate(with:sessionState:)).
 @Suite("Single-active-generation contract")
 struct SingleActiveGenerationTests {
-    @Test("shim supersede sequence cancels the previous generation")
-    func supersedeCancelsPrevious() {
+    @Test("GenerationTokenBox: cancelActive then install cancels only the previous token")
+    func tokenBoxSupersedeCancelsPrevious() {
         // Mirrors generate(with:sessionState:): cancelActive() then install(newToken).
         let box = GenerationTokenBox()
         let first = GenerationToken()
@@ -343,7 +343,8 @@ private final class IdempotentMockEngine: MockEngine, IdempotentEngine, @uncheck
         GenerationSessionState(
             kvCache: MockStateHandler(names: ["key_cache", "value_cache"], shape: [1, 4]),
             additionalStates: nil,
-            hasNonTruncatableStates: false
+            hasNonTruncatableStates: false,
+            ringCapacity: nil
         )
     }
 
@@ -638,7 +639,7 @@ extension OnDeviceEngineTests {
                     inferenceOptions: InferenceOptions(maxTokens: n)))
 
             // Prefix reuse must have kicked in on the continue (at least the prompt).
-            // A recurrent (hybrid) session replays on a pure extension and reports 0 hits.
+            // A recurrent (hybrid) session keeps its state on a pure extension and reports 0 hits.
             if session.store.hasNonTruncatableStates {
                 #expect(session.cursor.lastPrefixHitCount == 0)
                 #expect(engine.lastPrefixHitCount == 0)
@@ -713,7 +714,8 @@ extension OnDeviceEngineTests {
                 engine.generate(
                     with: ParityFixture.prompt + aTurnOne, sessionState: a,
                     samplingConfiguration: .greedy, inferenceOptions: options))
-            // A recurrent session reports 0 hits on a pure extension, so its count cannot show shared history; the output checks below cover that.
+            // A recurrent session reports 0 hits on a pure extension, so its count cannot show
+            // shared history; the output checks below cover that.
             if a.store.hasNonTruncatableStates {
                 #expect(a.cursor.lastPrefixHitCount == 0)
             } else {
