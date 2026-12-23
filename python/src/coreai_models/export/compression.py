@@ -11,6 +11,7 @@ using the coreai-opt library, including calibration data preparation.
 """
 
 import logging
+import os
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -29,6 +30,32 @@ from coreai_models.export.phases import log_export_phase
 from coreai_models.models.base import BaseForCausalLM, TraceSpec
 
 logger = logging.getLogger(__name__)
+
+PALETTIZE_WORKERS_ENV = "COREAI_PALETTIZE_WORKERS"
+DEFAULT_PALETTIZE_WORKERS = 32
+
+
+def palettize_num_workers() -> int:
+    """Worker count for k-means palettization: ``COREAI_PALETTIZE_WORKERS``, or 32 when unset.
+
+    coreai-opt clusters in a ``torch.multiprocessing`` spawn pool when ``num_workers > 1``.
+    Hosts that refuse shared memory (torch_shm_manager "Operation not permitted") can set
+    ``COREAI_PALETTIZE_WORKERS=1`` to cluster in the calling process.
+
+    Raises:
+        ValueError: if the variable is set to anything but a positive integer.
+    """
+    raw = os.environ.get(PALETTIZE_WORKERS_ENV, "").strip()
+    if not raw:
+        return DEFAULT_PALETTIZE_WORKERS
+    try:
+        workers = int(raw)
+    except ValueError:
+        workers = 0
+    if workers < 1:
+        raise ValueError(f"{PALETTIZE_WORKERS_ENV} must be a positive integer, got {raw!r}")
+    return workers
+
 
 try:
     from coreai_opt.base_model_compressor import ExportBackend
@@ -373,7 +400,9 @@ def palettize_pytorch_model(
     logger.info(f"Palettization config: {config}")
 
     palettizer = KMeansPalettizer(model, config)
-    prepared_model = palettizer.prepare(example_inputs=example_inputs, num_workers=32)
+    num_workers = palettize_num_workers()
+    logger.info(f"Palettization workers: {num_workers}")
+    prepared_model = palettizer.prepare(example_inputs=example_inputs, num_workers=num_workers)
 
     finalized_model = palettizer.finalize(prepared_model, backend=export_backend)
 
