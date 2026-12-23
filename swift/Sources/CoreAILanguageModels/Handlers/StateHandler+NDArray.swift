@@ -392,7 +392,7 @@ func zeroFillNDArray(_ array: inout NDArray) {
     // Every supported type zeroes to an all-zero bit pattern, so a raw memset covers them
     // without the scalar-type trap of a typed view.
     let byteCount = array.shape.reduce(1, *) * width
-    array.mutableRawView().withUnsafeMutableBytes { ptr, _, _ in
+    _ = array.mutableRawView().withUnsafeMutableBytes { ptr, _, _ in
         memset(ptr, 0, byteCount)
     }
 }
