@@ -17,11 +17,12 @@ def load_named_tensors_from_weight_files(
     huggingface_model_id: str,
     backend: BackendName = "huggingface",
 ) -> dict[str, torch.Tensor]:
-    """Download the model through the selected hub backend, then load all named tensors.
+    """Load all named tensors from a local checkpoint directory or a hub model id.
 
-    The hub manages local cache, so will not re-download if already cached.
-    With the default backend this keeps the original
-    ``huggingface_hub.snapshot_download`` call (via ``HuggingFaceBackend``).
+    A local directory is read in place with no hub call. A hub id is downloaded
+    through the selected backend; the hub manages local cache, so it will not
+    re-download if already cached. With the default backend this keeps the
+    original ``huggingface_hub.snapshot_download`` call (via ``HuggingFaceBackend``).
     """
     allow_patterns = [
         "*.json",
@@ -34,12 +35,10 @@ def load_named_tensors_from_weight_files(
         "*.jsonl",
         "*.jinja",
     ]
-    download_id = resolve_download_id(huggingface_model_id, backend)
-    path_str = get_backend(backend).snapshot(
-        download_id,
-        allow_patterns=allow_patterns,
-    )
-    model_path = Path(path_str)
+    model_path = Path(huggingface_model_id)
+    if not model_path.is_dir():
+        download_id = resolve_download_id(huggingface_model_id, backend)
+        model_path = Path(get_backend(backend).snapshot(download_id, allow_patterns=allow_patterns))
     weight_files = glob.glob(str(model_path / "model*.safetensors"))
     state_dict: dict[str, torch.Tensor] = {}
     for weight_file in weight_files:

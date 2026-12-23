@@ -7,7 +7,11 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
+import torch
+from safetensors.torch import save_file
 
 from coreai_models.hub import (
     BackendName,
@@ -162,6 +166,32 @@ def test_resolve_local(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     assert result == "/tmp/fake"
     # Id was translated before reaching the backend:
     assert calls == [("openai-mirror/gpt-oss-20b", ["*.json"])]
+
+
+def test_load_named_tensors_reads_local_dir_without_hub(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """A local checkpoint directory is read in place; the hub backend is never called."""
+    from coreai_models import _hf, hub
+
+    tensors = {
+        "embed.weight": torch.arange(6, dtype=torch.float32).reshape(2, 3),
+        "norm.weight": torch.ones(3),
+    }
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "tiny"}))
+
+    class _NoNetworkHF:
+        name: BackendName = "huggingface"
+
+        def snapshot(self, model_id: str, *, allow_patterns=None):
+            raise AssertionError(f"hub must not be called for a local dir, got {model_id!r}")
+
+    monkeypatch.setitem(hub._BACKENDS, "huggingface", _NoNetworkHF())
+    loaded = _hf.load_named_tensors_from_weight_files(str(tmp_path))
+    assert loaded.keys() == tensors.keys()
+    for key, value in tensors.items():
+        assert torch.equal(loaded[key], value)
 
 
 # ---------------------------------------------------------------------------
