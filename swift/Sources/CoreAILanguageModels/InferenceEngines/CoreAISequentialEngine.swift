@@ -529,6 +529,7 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
             logitBuffer = readNDArray(logitsArray, as: LogitsScalarType.self, count: batchSize * vocab)
         }
 
+        // Returned unchecked: a sampled row is checked by `DecodeLoop.decodeStep`, and scored rows are not sampled.
         sessionState.processedTokenCount += batchSize
 
         InstrumentsProfiler.endCustomInterval(
@@ -595,6 +596,7 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
             tokensPerRow: promptRows,
             startPositions: Array(repeating: 0, count: n),
             session: batchSession)
+        try Self.checkLiveRows(perRowLast, live: live, position: promptLen - 1)
         let prefillSeconds = (SuspendingClock.now - prefillStart).inSeconds
 
         let decodeStart = SuspendingClock.now
@@ -613,6 +615,7 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
                 tokensPerRow: toks.map { [$0] },
                 startPositions: Array(repeating: promptLen + s, count: n),
                 session: batchSession)
+            try Self.checkLiveRows(perRowLast, live: live, position: promptLen + s)
         }
         let decodeSeconds = (SuspendingClock.now - decodeStart).inSeconds
         return BatchedRunResult(
@@ -644,6 +647,13 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
             tokensPerRow: tokensPerRow, startPositions: Array(repeating: startPosition, count: n),
             session: session)
         return readNDArray(out, as: LogitsScalarType.self, count: n * tokensPerRow[0].count * config.vocabSize)
+    }
+
+    /// Checks the rows that are still generating, before they are sampled. A finished row is not sampled.
+    private static func checkLiveRows(_ rows: [[LogitsScalarType]], live: [Bool], position: Int) throws {
+        for (b, row) in rows.enumerated() where live[b] {
+            if let failure = LogitRowFiniteness.failure(in: row, position: position) { throw failure }
+        }
     }
 
     /// Copies `count` rows of `rowLength` logits out of `array`. Row `b` starts at element

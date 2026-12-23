@@ -401,6 +401,10 @@ public enum InferenceRuntimeError: Error, LocalizedError {
     /// The request asks for something this engine cannot do (for example a seed on the GPU pipelined engine);
     /// servers answer it with 400. Internal faults use `invalidArgument`/`invalidState`.
     case requestRefused(String)
+    /// A logits row a token would be sampled from is refused: it holds a NaN, or it is one value everywhere.
+    /// `position` is the absolute position whose logits failed. The request stops before any token is taken
+    /// from the row.
+    case invalidLogits(position: Int, reason: InvalidLogitsReason)
     case genericError(String)
 
     /// True for `.queueFull`.
@@ -448,10 +452,29 @@ public enum InferenceRuntimeError: Error, LocalizedError {
             return "Unsupported decoder option: \(description)"
         case .requestRefused(let description):
             return "Request refused: \(description)"
+        case .invalidLogits(let position, let reason):
+            switch reason {
+            case .nan:
+                return
+                    "Non-finite logits at position \(position): the model's output is invalid. "
+                    + "The request was stopped."
+            case .unwritten:
+                return
+                    "The logits at position \(position) were not written (every value is the same): the GPU work "
+                    + "probably failed, for example out of memory. The request was stopped."
+            }
         case .genericError(let message):
             return message
         }
     }
+}
+
+/// Why a logits row was refused. See ``InferenceRuntimeError/invalidLogits(position:reason:)``.
+public enum InvalidLogitsReason: Sendable, Equatable {
+    /// The row holds a NaN.
+    case nan
+    /// Every entry is the same finite value, so the row was never written.
+    case unwritten
 }
 
 // MARK: - Engine Options

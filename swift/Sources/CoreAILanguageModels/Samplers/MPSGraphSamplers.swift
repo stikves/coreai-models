@@ -221,6 +221,12 @@ private func applyAdditiveStage(
     return graph.addition(logits, additiveF32, name: name)
 }
 
+/// Clamps an argmax token id to 0 or more. An all-NaN row gives -1, which must not reach the next step's
+/// input. The engine refuses that row from its logits, so the clamped id is never sampled.
+private func clampTokenStage(graph: MPSGraph, argmax: MPSGraphTensor, name: String) -> MPSGraphTensor {
+    graph.maximum(argmax, graph.constant(0, dataType: .int32), name: name)
+}
+
 // MARK: - MPSGraph Argmax Sampler
 
 /// MPSGraph-based argmax sampler using Apple's optimized reductionArgMaximum.
@@ -332,12 +338,10 @@ final class MPSGraphArgmaxSampler: @unchecked Sendable {
             name: "argmax"
         )
 
-        // Cast to Int32 for token ID
-        let outputTensor = graph.cast(
-            argmaxInt64,
-            to: .int32,
-            name: "token_id"
-        )
+        // Cast to Int32 for token ID. An all-NaN row makes argmax return -1, which the pipelined engine would
+        // feed back as the next input, so the id is clamped to 0 (the caller checks the row itself).
+        let outputTensor = clampTokenStage(
+            graph: graph, argmax: graph.cast(argmaxInt64, to: .int32, name: "token_id_raw"), name: "token_id")
         self.outputTensor = outputTensor
 
         // Compile to executable
@@ -454,7 +458,8 @@ final class MPSGraphArgmaxSampler: @unchecked Sendable {
         }
 
         let cArgmax = cGraph.reductionArgMaximum(with: argmaxInput, axis: 1, name: "argmax")
-        let cOutput = cGraph.cast(cArgmax, to: .int32, name: "token_id")
+        let cOutput = clampTokenStage(
+            graph: cGraph, argmax: cGraph.cast(cArgmax, to: .int32, name: "token_id_raw"), name: "token_id")
 
         var cFeeds: [MPSGraphTensor: MPSGraphShapedType] = [
             cLogits: MPSGraphShapedType(shape: [1, vocabSize as NSNumber], dataType: .float16),

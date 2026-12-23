@@ -651,7 +651,8 @@ func startStreamingDecode(
 /// `error` as the client should see it. An engine or strategy that refuses what the client asked for
 /// (`requestRefused`, such as a seed on the pipelined engine, or `unsupportedDecoderOption`) becomes
 /// `ServerError.badRequest` (HTTP 400). `invalidArgument` and `invalidState` are internal or
-/// configuration faults and stay 500. Any other error is returned as it is.
+/// configuration faults and stay 500, as does `invalidLogits`: a NaN or unwritten row is the model's or
+/// the GPU's fault, not the client's. Any other error is returned as it is.
 func badRequestIfRefused(_ error: any Error) -> any Error {
     guard let runtimeError = error as? InferenceRuntimeError else { return error }
     switch runtimeError {
@@ -660,7 +661,7 @@ func badRequestIfRefused(_ error: any Error) -> any Error {
     case .functionNotFound, .modelNotFound, .modelLoadingFailed, .invalidState, .invalidArgument,
         .logitsExtractionFailed, .invalidInputType, .invalidOutputType, .unsupportedLogitsType,
         .unsupportedTokenType, .contextLengthExceeded, .unsupportedEngine, .unsupportedEngineVariant,
-        .bufferAllocationFailed, .queueFull, .genericError:
+        .bufferAllocationFailed, .queueFull, .genericError, .invalidLogits:
         return error
     }
 }

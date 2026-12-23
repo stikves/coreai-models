@@ -662,6 +662,10 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
         generationStartOffset: Int = 0, step: Int = 0
     ) async throws -> (logits: [LogitsScalarType]?, token: Int32) {
         var logitBuffer = try await forwardLastLogits(inputTokens: inputTokens)
+        // A refused row is never sampled, as in the other decode paths.
+        if let failure = LogitRowFiniteness.failure(in: logitBuffer, position: inputTokens.count - 1) {
+            throw failure
+        }
 
         // Final-logit soft cap. The iOS export leaves `c · tanh(logits / c)` out of the
         // graph (tanh is best run on the CPU rather than in the graph), so apply it here
@@ -911,25 +915,32 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
                 // Only the positions from `captureFrom` on are results; earlier rows of the batch
                 // are committed positions that were re-run to reach the batch boundary.
                 let firstRow = max(0, captureFrom - batchStartToken)
+                var refused: InferenceRuntimeError?
                 try Self.withLogitRows(logitsArray) { rows in
-                    switch capture {
-                    case .none:
-                        break
-                    case .argmax:
-                        for local in firstRow..<tokensInBatch {
+                    // Each captured row is checked before it is read, so a refused row stops the verify
+                    // before any argmax or copy reads it.
+                    for local in firstRow..<tokensInBatch {
+                        let row = UnsafeBufferPointer(start: rows + local * vocab, count: vocab)
+                        if let failure = LogitRowFiniteness.failure(in: row, position: batchStartToken + local) {
+                            refused = failure
+                            return
+                        }
+                        switch capture {
+                        case .none:
+                            break
+                        case .argmax:
                             let top = Self.scanRow(
                                 rows + local * vocab, vocab: vocab, count: 1, softcap: softcap,
                                 scratch: &scratch)
                             result.argmax.append(top.indices.first ?? 0)
-                        }
-                    case .fullLogits:
-                        for local in firstRow..<tokensInBatch {
-                            var row = Array(UnsafeBufferPointer(start: rows + local * vocab, count: vocab))
-                            if let softcap { LogitSoftcapProcessor.apply(to: &row, cap: softcap) }
-                            result.logits.append(row)
+                        case .fullLogits:
+                            var copy = Array(row)
+                            if let softcap { LogitSoftcapProcessor.apply(to: &copy, cap: softcap) }
+                            result.logits.append(copy)
                         }
                     }
                 }
+                if let refused { throw refused }
             }
 
             // The hidden states of the captured positions, in the order the rows above were taken.

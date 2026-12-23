@@ -55,6 +55,9 @@ enum SchedulerKVStep {
     case logits([LogitsScalarType])
     /// The row has no positions left, so its request finishes as if it had reached `maxTokens`.
     case rowFull
+    /// The row's logits are refused (see ``LogitRowFiniteness``). Its request fails with this error; other rows
+    /// are unaffected.
+    case invalidLogits(InferenceRuntimeError)
 }
 
 // MARK: - Contiguous batch session
@@ -155,7 +158,15 @@ final class ContiguousSchedulerKV: SchedulerKV, @unchecked Sendable {
         var steps = [SchedulerKVStep](repeating: .rowFull, count: rows.count)
         guard !carried.isEmpty else { return steps }
         let logits = try await step.decodeBatch(tokensPerRow: tokens, startPositions: cursors, session: session)
-        for index in carried { steps[index] = .logits(logits[rows[index].row]) }
+        // Checked per row: a refused row ends only its own request.
+        for index in carried {
+            let row = rows[index].row
+            if let failure = LogitRowFiniteness.failure(in: logits[row], position: rows[index].cursor) {
+                steps[index] = .invalidLogits(failure)
+            } else {
+                steps[index] = .logits(logits[row])
+            }
+        }
         return steps
     }
 

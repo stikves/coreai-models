@@ -297,6 +297,9 @@ package final class BatchScheduler: RequestSink, @unchecked Sendable {
                                 + "maxTokens", component: "BatchScheduler")
                         active[slot]!.continuation.yield(.finished(.maxTokens))
                         retire(slot, active: &active)
+                    case .invalidLogits(let error):
+                        // Only this request fails; the failure was logged where the row was checked.
+                        retire(slot, active: &active, throwing: error)
                     }
                 }
             }

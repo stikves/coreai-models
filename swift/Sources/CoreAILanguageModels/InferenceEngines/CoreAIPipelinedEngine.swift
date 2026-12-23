@@ -1240,7 +1240,7 @@ struct EngineImpl: ~Copyable {
         let localPenaltyState = penaltyState
         let localAdditiveState = additivePenaltyState
         let localGPUErrors = gpuErrors
-        let completionCallback: (Int32, Error?) -> Void = { nextToken, error in
+        let finishStep: (Int32, Error?) -> Void = { nextToken, error in
             // Update penalty/additive state BEFORE releasing the gate.
             localPenaltyState?.recordToken(nextToken)
             localAdditiveState?.recordToken(nextToken)
@@ -1259,6 +1259,10 @@ struct EngineImpl: ~Copyable {
             // A failed command buffer (this step's or an earlier one's) left the logits unwritten.
             localGPUErrors.yield(nextToken, to: continuation)
         }
+        // The sampled row is checked before the step finishes, so a refused row is the step's error.
+        let completionCallback = LogitRowFiniteness.guardingSampledRow(
+            finishStep, logits: samplerLogitsBuffer, byteOffset: logitsOffset, rowLength: config.vocabSize,
+            position: currentStep + actualTokenCount - 1, gpuErrors: localGPUErrors)
 
         do {
             if queryLength == 1, let compositeSampler = localGPUSampler as? MPSGraphCompositeSampler,
@@ -1774,6 +1778,9 @@ struct EngineImpl: ~Copyable {
             offset: processedTokenCount, queryLength: queryLength,
             ringCapacity: slidingRingCapacity)
 
+        // The sampled token's position, read before the defer below advances the cursor.
+        let positionForCheck = processedTokenCount + actualTokenCount - 1
+
         defer {
             processedTokenCount += actualTokenCount
             step += 1
@@ -1873,34 +1880,38 @@ struct EngineImpl: ~Copyable {
             to: computeStream
         )
 
-        // GPU sampling
+        // GPU sampling. The sampled row is the last one of this step's logits, checked before the caller resumes.
         let outputBuffer = inputTokensBuffer
         let queue = pipelineQueue
+        let checkedCompletion = LogitRowFiniteness.guardingSampledRow(
+            completion, logits: logitsBuffer,
+            byteOffset: (queryLength - 1) * vocabSize * MemoryLayout<UInt16>.size,
+            rowLength: vocabSize, position: positionForCheck)
 
         if queryLength == 1 {
             try gpuSampler.encode(
                 to: queue, logitsBuffer: logitsBuffer, logitsOffset: 0,
                 outputBuffer: outputBuffer, outputOffset: 0,
-                applyBitmask: applyBitmask, completion: completion
+                applyBitmask: applyBitmask, completion: checkedCompletion
             )
         } else {
             if let compositeSampler = gpuSampler as? MPSGraphCompositeSampler {
                 compositeSampler.encodeWithSlice(
                     to: queue, logitsBuffer: logitsBuffer, queryLength: actualTokenCount,
                     outputBuffer: outputBuffer, outputOffset: 0,
-                    applyBitmask: applyBitmask, completion: completion
+                    applyBitmask: applyBitmask, completion: checkedCompletion
                 )
             } else if let argmaxSampler = gpuSampler as? MPSGraphArgmaxSampler {
                 argmaxSampler.encodeWithSlice(
                     to: queue, logitsBuffer: logitsBuffer, queryLength: actualTokenCount,
                     outputBuffer: outputBuffer, outputOffset: 0,
-                    applyBitmask: applyBitmask, completion: completion
+                    applyBitmask: applyBitmask, completion: checkedCompletion
                 )
             } else {
                 gpuSampler.encodeWithSlice(
                     to: queue, logitsBuffer: logitsBuffer, queryLength: actualTokenCount,
                     outputBuffer: outputBuffer, outputOffset: 0,
-                    completion: completion
+                    completion: checkedCompletion
                 )
             }
         }

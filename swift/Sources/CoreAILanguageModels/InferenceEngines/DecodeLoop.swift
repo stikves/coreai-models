@@ -97,6 +97,14 @@ struct DecodeLoop {
 
             let logitBuffer = try await forward(inputTokens)
 
+            // A sampled row is checked before the sampler reads it, so a refused row stops the request with
+            // no token taken from it. A forced row is scored, not sampled, so it is returned unchecked.
+            if forcedContinuation == nil,
+                let failure = LogitRowFiniteness.failure(in: logitBuffer, position: inputTokens.count - 1)
+            {
+                throw failure
+            }
+
             // Check cancellation after inference step
             if generationToken.isCancelled {
                 stopReasonStore.set(.cancelled)

@@ -62,4 +62,99 @@ struct DecodeLoopTests {
         #expect(output.logits == capped)
         #expect(output.tokenId == 1)
     }
+
+    /// Runs `steps` decode steps over a `vocab`-wide model whose row at `nanStep` is poisoned: a NaN, or
+    /// all `poison` (as a failed GPU step leaves it). Returns the steps that completed and the error that
+    /// stopped the loop, if any.
+    private static func runSteps(
+        steps: Int, nanStep: Int, vocab: Int, forced: [Int32]?, poison: LogitsScalarType = .nan
+    ) async -> (completed: [InferenceOutput], error: Error?) {
+        var loop = DecodeLoop(
+            input: [3],
+            samplingConfiguration: SamplingConfiguration(temperature: 0),
+            samplingPolicy: SamplingPolicy(logitSoftcap: nil, normalizesSampling: false),
+            inferenceOptions: InferenceOptions(
+                maxTokens: steps, logits: .allPositions, forcedContinuation: forced),
+            maxContextLength: 8_192,
+            stopReasonStore: StopReasonStore(),
+            generationToken: GenerationToken(),
+            release: {}
+        )
+        var completed: [InferenceOutput] = []
+        do {
+            while loop.shouldContinue() {
+                // The row for step s is computed from the s + 1 tokens seen so far.
+                guard
+                    let output = try await loop.decodeStep(forward: { inputs in
+                        var row = [LogitsScalarType](repeating: 0, count: vocab)
+                        row[1] = 1
+                        if inputs.count == nanStep + 1 {
+                            if poison.isNaN {
+                                row[0] = poison
+                            } else {
+                                row = [LogitsScalarType](repeating: poison, count: vocab)
+                            }
+                        }
+                        return row
+                    })
+                else { break }
+                completed.append(output)
+            }
+            return (completed, nil)
+        } catch {
+            return (completed, error)
+        }
+    }
+
+    @Test(
+        "a forced NaN row at a long-context position is scored, not sampled; a sampled one stops the loop")
+    func forcedNaNRowIsScored() async throws {
+        // 2,500 steps: the NaN row is past the first 2,048, in the middle of a long run.
+        let steps = 2_500
+        let nanStep = 2_100
+        let vocab = 8
+        let forced = (0..<steps).map { Int32($0 % vocab) }
+
+        // Forced: every step completes and hands its row back, the NaN one included, with the forced token.
+        let scored = await Self.runSteps(steps: steps, nanStep: nanStep, vocab: vocab, forced: forced)
+        #expect(scored.error == nil)
+        #expect(scored.completed.count == steps)
+        #expect(scored.completed.map(\.tokenId) == forced)
+        let nanRow = try #require(scored.completed[nanStep].logits)
+        #expect(nanRow[0].isNaN)
+        let rowsWithNaN = scored.completed.indices.filter { index in
+            scored.completed[index].logits?.contains(where: \.isNaN) == true
+        }
+        #expect(rowsWithNaN == [nanStep])
+
+        // Sampled: the same row stops the loop at its position, and no token is chosen from it.
+        let sampled = await Self.runSteps(steps: steps, nanStep: nanStep, vocab: vocab, forced: nil)
+        #expect(sampled.completed.count == nanStep)
+        if case .some(InferenceRuntimeError.invalidLogits(let position, let reason)) = sampled.error {
+            #expect(position == nanStep)
+            #expect(reason == .nan)
+        } else {
+            Issue.record("the sampled NaN row did not stop the loop: \(String(describing: sampled.error))")
+        }
+    }
+
+    @Test("a sampled zero row (a failed GPU step) stops the loop as unwritten; a forced one is scored")
+    func zeroRowStopsTheLoop() async throws {
+        let steps = 2_500
+        let zeroStep = 2_100
+        let vocab = 8
+        let sampled = await Self.runSteps(steps: steps, nanStep: zeroStep, vocab: vocab, forced: nil, poison: 0)
+        #expect(sampled.completed.count == zeroStep)
+        if case .some(InferenceRuntimeError.invalidLogits(let position, let reason)) = sampled.error {
+            #expect(position == zeroStep)
+            #expect(reason == .unwritten)
+        } else {
+            Issue.record("the sampled zero row did not stop the loop: \(String(describing: sampled.error))")
+        }
+        // A forced row is handed back for scoring.
+        let forced = (0..<steps).map { Int32($0 % vocab) }
+        let scored = await Self.runSteps(steps: steps, nanStep: zeroStep, vocab: vocab, forced: forced, poison: 0)
+        #expect(scored.error == nil)
+        #expect(scored.completed.count == steps)
+    }
 }
