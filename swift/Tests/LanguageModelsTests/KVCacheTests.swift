@@ -204,6 +204,28 @@ struct KVCacheStrideTests {
     }
 }
 
+// MARK: - Growing KV Cache Capacity Cap Tests
+
+/// Tests for the growth cap GrowingKVCache uses. A dynamic sequence dim (-1) must cap at the max
+/// context length, not Int.max, or pipelined growth doubles past the model's context limit.
+/// Building a real GrowingKVCache needs an NDArrayDescriptor, which CoreAIRuntime exposes no initializer for,
+/// so these tests cover the cap rule itself.
+@Suite("Growing KV Cache Capacity Cap")
+struct GrowingKVCacheCapTests {
+    @Test("Dynamic seq dim caps growth at max context length, not Int.max")
+    func dynamicSeqDimCapsAtMaxContext() {
+        // Initial 256 doubles to 65536 for 40000 tokens; the cap must hold it at 40960.
+        let cap = GrowingKVCache.resolveMaxCapacity(modelSeqDim: -1, fallback: 40960)
+        #expect(cap == 40960)
+    }
+
+    @Test("Static seq dim from the model wins over max context length")
+    func staticSeqDimWins() {
+        let cap = GrowingKVCache.resolveMaxCapacity(modelSeqDim: 8192, fallback: 40960)
+        #expect(cap == 8192)
+    }
+}
+
 // MARK: - Metal Blit Copy Tests
 
 /// Tests for the actual KV cache growth mechanism using Metal blit encoder.

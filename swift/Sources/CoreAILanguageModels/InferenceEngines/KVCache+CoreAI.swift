@@ -182,7 +182,8 @@ enum KVCacheFactory {
                 device: device,
                 keyReqs: keyReqs,
                 valueReqs: valueReqs,
-                initialCapacity: size
+                initialCapacity: size,
+                maxCapacity: maxContextLength
             )
         case .chunked:
             // Chunked not yet implemented - fall back to static
@@ -326,19 +327,21 @@ struct GrowingKVCache: CoreAIKVCache {
     /// Saves ~24µs per growth event by avoiding MPSNDArrayIdentity allocation.
     private let identityKernel: MPSNDArrayIdentity
 
-    /// Initialize growing KV cache with small initial capacity.
+    /// Initialize a growing KV cache that starts at `initialCapacity` and grows up to `maxCapacity` tokens.
     ///
     /// - Parameters:
     ///   - device: Metal device for buffer allocation
     ///   - keyReqs: Tensor requirements for key cache (from graph descriptor)
     ///   - valueReqs: Tensor requirements for value cache (from graph descriptor)
     ///   - initialCapacity: Starting capacity in tokens (default 256)
+    ///   - maxCapacity: Growth cap in tokens, used when the graph's sequence dim is dynamic
     /// - Throws: If initial buffer allocation fails
     init(
         device: MTLDevice,
         keyReqs: NDArrayDescriptor,
         valueReqs: NDArrayDescriptor,
-        initialCapacity: Int = 256
+        initialCapacity: Int = 256,
+        maxCapacity: Int
     ) throws {
         self.device = device
         self.keyReqsTemplate = keyReqs
@@ -346,12 +349,8 @@ struct GrowingKVCache: CoreAIKVCache {
         self.sequenceDim = KVCacheFactory.detectSequenceDim(shape: keyReqs.shape)
         self.identityKernel = MPSNDArrayIdentity(device: device)
 
-        // Note: maxCapacity may be -1 for models with dynamic sequence dimension.
-        // In that case, we use Int.max to allow unbounded growth.
-        let maxCapacityFromModel = keyReqs.shape[sequenceDim]
-
-        // If model has dynamic seq dim (-1), allow "unlimited" growth
-        self.maxCapacity = maxCapacityFromModel > 0 ? maxCapacityFromModel : Int.max
+        // A static seq dim (> 0) in the graph is the hard limit; a dynamic one (-1) is capped at `maxCapacity`.
+        self.maxCapacity = Self.resolveMaxCapacity(modelSeqDim: keyReqs.shape[sequenceDim], fallback: maxCapacity)
         self.currentCapacity = initialCapacity
 
         // Build concrete shapes with initial capacity.
@@ -386,6 +385,11 @@ struct GrowingKVCache: CoreAIKVCache {
         CLILogger.log(
             "GrowingKVCache allocated (initial): \(shapeDesc), Total: \(fmt.string(fromByteCount: Int64(keyByteCount + valueByteCount)))"
         )
+    }
+
+    /// Growth cap: the model's static sequence dim if it has one, otherwise `fallback` (the max context length).
+    static func resolveMaxCapacity(modelSeqDim: Int, fallback: Int) -> Int {
+        modelSeqDim > 0 ? modelSeqDim : fallback
     }
 
     /// Ensure capacity for context length (asynchronous convenience wrapper).
