@@ -18,7 +18,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
 import torch
 import torch.nn as nn
 from safetensors.torch import save_file
@@ -31,7 +30,6 @@ from coreai_models._constants import (
     SLIDING_VALUE_CACHE_NAME,
     VALUE_CACHE_NAME,
 )
-from coreai_models.models.macos import muse_glimmer
 from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLM
 from coreai_models.primitives.macos.fractional_q4 import unpack_fractional_q4
 
@@ -287,21 +285,8 @@ def save_tiny_int4_checkpoint(
     return tensors
 
 
-class _LocalBackend:
-    def snapshot(self, model_id: str, *, allow_patterns=None) -> str:
-        return model_id
-
-
-def use_local_checkpoints(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make the Muse Glimmer text loaders read a local directory instead of downloading."""
-    monkeypatch.setattr(muse_glimmer, "get_backend", lambda _name: _LocalBackend())
-
-
-def load_int4_model(
-    path: Path, monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
-) -> MuseGlimmerForCausalLM:
+def load_int4_model(path: Path, dtype: torch.dtype) -> MuseGlimmerForCausalLM:
     """The model the ``native_quantized`` export loads from the checkpoint at ``path``."""
-    use_local_checkpoints(monkeypatch)
     return MuseGlimmerForCausalLM.from_hf_memory_efficient(
         str(path), target_dtype=dtype, checkpoint_quantization="fractional_q4"
     ).eval()

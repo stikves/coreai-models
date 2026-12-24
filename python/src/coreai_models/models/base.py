@@ -694,6 +694,24 @@ class BaseForCausalLM(torch.nn.Module):
         """
         ...
 
+    def _mutate_shared_state_dict(self: Self, state_dict: dict[str, torch.Tensor]) -> None:
+        """Sanitize the shared slice (embeddings, norm, lm_head, ...) in place before it is saved.
+
+        :meth:`from_hf_memory_efficient` calls this once on the shared tensors, before it writes
+        them to ``mmap_path`` and assigns them. A model that renames, imports or drops shared
+        keys does it here so the file holds the final tensors. Does nothing by default.
+        """
+
+    def _prepare_checkpoint_quantization(
+        self: Self, checkpoint_quantization: str | None, target_dtype: torch.dtype
+    ) -> None:
+        """Prepare the built model for a packed checkpoint, before any weight is loaded.
+
+        Called by :meth:`from_hf_memory_efficient` once the model is built. A subclass that
+        imports a ``checkpoint_quantization`` swaps its modules for the packed form here. Does
+        nothing by default, and nothing when ``checkpoint_quantization`` is None.
+        """
+
     # ------------------------------------------------------------------
     # Export contract
     #
@@ -1102,6 +1120,16 @@ class BaseForCausalLM(torch.nn.Module):
         return model
 
     @classmethod
+    def _uncast_checkpoint_key(cls, key: str) -> bool:
+        """Whether checkpoint tensor ``key`` stays in its stored dtype when it is loaded.
+
+        Consulted by :meth:`from_hf_memory_efficient` only when a ``checkpoint_quantization`` is
+        requested, so a model that reads packed weights can keep their bytes. No key is kept by
+        default.
+        """
+        return False
+
+    @classmethod
     def from_hf_memory_efficient(
         cls: type[T],
         huggingface_model_id_or_path: str,
@@ -1115,6 +1143,7 @@ class BaseForCausalLM(torch.nn.Module):
         use_attention_mask: bool = False,
         backend: BackendName = "huggingface",
         stream_weights: bool = False,
+        checkpoint_quantization: str | None = None,
     ) -> T:
         """Load model from HuggingFace with layer-by-layer memory offloading.
 
@@ -1152,6 +1181,9 @@ class BaseForCausalLM(torch.nn.Module):
                 mmap is assigned as it is, and a large derived tensor (see
                 ``BaseForCausalLM._spill_dir``) goes to a file in ``mmap_path`` and back.
                 Needs ``mmap_path``. The values are the same as without it.
+            checkpoint_quantization: The checkpoint's packed ``quantization_config.quant_method``,
+                imported unchanged by a model that declares it in ``checkpoint_quantizations``
+                (see :meth:`_prepare_checkpoint_quantization`). None reads float weights.
         """
         if stream_weights and mmap_path is None:
             raise ValueError(
@@ -1180,6 +1212,8 @@ class BaseForCausalLM(torch.nn.Module):
             init_kwargs["use_attention_mask"] = use_attention_mask
         model = cls(**init_kwargs)
         model.to(dtype=target_dtype)
+        model._prepare_checkpoint_quantization(checkpoint_quantization, target_dtype)
+        keep_uncast = cls._uncast_checkpoint_key if checkpoint_quantization is not None else None
 
         safetensors_files = resolve_safetensors_files(model_dir)
         per_layer_index, shared_index = _build_safetensors_key_index(
@@ -1191,8 +1225,11 @@ class BaseForCausalLM(torch.nn.Module):
 
         # Shared params first (embeddings, norm, lm_head, ...).
         file_backed = FileBackedTensors() if stream_weights else None
-        shared_dict = load_tensors_for_keys(shared_index, target_dtype, mmap_views=file_backed)
+        shared_dict = load_tensors_for_keys(
+            shared_index, target_dtype, mmap_views=file_backed, keep_uncast=keep_uncast
+        )
         shared_dict = {k.removeprefix(hf_state_dict_prefix): v for k, v in shared_dict.items()}
+        model._mutate_shared_state_dict(shared_dict)
         del shared_index
 
         if mmap_path is not None:
@@ -1214,7 +1251,7 @@ class BaseForCausalLM(torch.nn.Module):
             for layer_idx in sorted(per_layer_index.keys()):
                 layer_key_to_file = per_layer_index.pop(layer_idx)
                 layer_sd = load_tensors_for_keys(
-                    layer_key_to_file, target_dtype, mmap_views=file_backed
+                    layer_key_to_file, target_dtype, mmap_views=file_backed, keep_uncast=keep_uncast
                 )
                 layer_sd = {k.removeprefix(hf_state_dict_prefix): v for k, v in layer_sd.items()}
                 del layer_key_to_file

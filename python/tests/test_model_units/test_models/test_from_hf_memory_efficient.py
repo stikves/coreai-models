@@ -101,9 +101,11 @@ class TestLowMemoryLoad:
         returned: list[torch.Tensor] = []
         real_load = base_module.load_tensors_for_keys
 
-        def spy(key_to_file, target_dtype, mmap_views=None):  # type: ignore[no-untyped-def]
+        def spy(key_to_file, target_dtype, mmap_views=None, keep_uncast=None):  # type: ignore[no-untyped-def]
             read_keys.extend(key_to_file)
-            loaded = real_load(key_to_file, target_dtype, mmap_views=mmap_views)
+            loaded = real_load(
+                key_to_file, target_dtype, mmap_views=mmap_views, keep_uncast=keep_uncast
+            )
             returned.extend(loaded.values())
             return loaded
 

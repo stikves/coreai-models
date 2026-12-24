@@ -27,10 +27,9 @@ step is correct only while it stays within the ring, and the Swift engine
 refuses steps that would evict).
 """
 
-import gc
 import json
 import os
-from types import SimpleNamespace
+import re
 from typing import Any, ClassVar
 
 import torch
@@ -46,14 +45,7 @@ from coreai_models._constants import (
 )
 from coreai_models._hf import checkpoint_quant_method, refuse_import_only_checkpoint
 from coreai_models.hub import BackendName, get_backend, resolve_download_id
-from coreai_models.models.base import (
-    BaseForCausalLM,
-    EagerState,
-    TraceSpec,
-    _save_and_mmap_safetensors,
-    load_tensors_for_keys,
-    resolve_safetensors_files,
-)
+from coreai_models.models.base import BaseForCausalLM, EagerState, TraceSpec
 from coreai_models.primitives.macos.cache import (
     KVCache,
     RingKVCache,
@@ -447,6 +439,84 @@ def _fractional_q4_module_names(num_layers: int) -> list[str]:
     return names
 
 
+_LAYER_KEY_RE = re.compile(r"model\.layers\.(\d+)\.")
+
+
+def _normalize_text_keys(state_dict: dict[str, torch.Tensor]) -> None:
+    """Name a text decoder's keys ``model.<...>`` (``lm_head.<...>`` is already named), in place.
+
+    A key arrives either as the checkpoint has it (``model.language_model.<...>``) or with the
+    loader's ``model.language_model.`` prefix stripped (``layers.<i>.<...>``, ``norm.weight``,
+    ``embed_tokens.<...>``). Vision keys are dropped. Idempotent on keys already named.
+    """
+    prefix = "model.language_model."
+    for key in list(state_dict.keys()):
+        if key.startswith("model.vision_tower.") or key.startswith("model.vision_"):
+            del state_dict[key]
+        elif key.startswith(prefix):
+            state_dict["model." + key[len(prefix) :]] = state_dict.pop(key)
+        elif key.startswith(("layers.", "norm.", "embed_tokens.")):
+            state_dict["model." + key] = state_dict.pop(key)
+
+
+def _convert_fractional_q4(state_dict: dict[str, torch.Tensor], dtype: torch.dtype) -> None:
+    """Replace each packed module's weight_packed / weight_scale / weight_offset tensors with its
+    Core AI buffers, in place. A dict with no packed tensor is left alone."""
+    packed = {key: state_dict.pop(key) for key in list(state_dict) if is_fractional_q4_key(key)}
+    if packed:
+        state_dict.update(fractional_q4_state_dict(packed, dtype))
+
+
+def _identity_qk_norm(
+    state_dict: dict[str, torch.Tensor], head_dim: int, dtype: torch.dtype
+) -> None:
+    """Give each layer in ``state_dict`` an identity qk_norm weight, unless it already has one.
+
+    The checkpoint has no qk_norm weights; the norm is an RMSNorm whose weight of ones is a no-op.
+    """
+    layers = {int(m.group(1)) for key in state_dict if (m := _LAYER_KEY_RE.match(key))}
+    for layer_idx in sorted(layers):
+        state_dict.setdefault(
+            f"model.layers.{layer_idx}.self_attn.qk_norm.weight",
+            torch.ones(head_dim, dtype=dtype),
+        )
+
+
+def _read_checkpoint_config(huggingface_model_id_or_path: str, backend: BackendName) -> dict:
+    """The checkpoint's top-level ``config.json``. Downloads only that file; a local directory is
+    read in place."""
+    if os.path.isdir(huggingface_model_id_or_path):
+        model_dir = huggingface_model_id_or_path
+    else:
+        model_dir = get_backend(backend).snapshot(
+            resolve_download_id(huggingface_model_id_or_path, backend),
+            allow_patterns=["config.json"],
+        )
+    with open(os.path.join(model_dir, "config.json")) as config_file:
+        return json.load(config_file)
+
+
+def _check_checkpoint_quantization(
+    huggingface_model_id_or_path: str, backend: BackendName, checkpoint_quantization: str | None
+) -> None:
+    """Refuse a checkpoint whose declared ``quantization_config.quant_method`` is not the one the
+    loader was asked for.
+
+    Raises:
+        ValueError: if the declared and the requested quantization differ.
+    """
+    declared = checkpoint_quant_method(
+        _read_checkpoint_config(huggingface_model_id_or_path, backend)
+    )
+    if declared != checkpoint_quantization:
+        raise ValueError(
+            f"{huggingface_model_id_or_path} declares quantization_config.quant_method "
+            f"{declared!r}, but the loader was asked for {checkpoint_quantization!r}. A packed "
+            "fractional_q4 checkpoint exports with --compression native_quantized, any other "
+            "Muse Glimmer checkpoint with a preset that reads float weights."
+        )
+
+
 class MuseGlimmerForCausalLM(BaseForCausalLM):
     _HF_MODEL_CLASS = None
 
@@ -459,10 +529,24 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
     supports_graph_quantization = False
     # Packed checkpoint formats `from_hf_memory_efficient` imports unchanged (`native_quantized`).
     checkpoint_quantizations: ClassVar[tuple[str, ...]] = (FRACTIONAL_Q4,)
+    # lm_head sits at the checkpoint root, outside model.language_model. (Its packed form, if the
+    # checkpoint has one, is three tensors.)
+    _extra_hf_shared_keys = [
+        "lm_head.weight",
+        "lm_head.weight_packed",
+        "lm_head.weight_scale",
+        "lm_head.weight_offset",
+    ]
 
     @classmethod
     def _get_reauthored_config(cls, hf_config, max_context_length=None, num_layers=None):
         return _reauthor_text_config(hf_config, max_context_length, num_layers)
+
+    @override
+    @classmethod
+    def _uncast_checkpoint_key(cls, key: str) -> bool:
+        # The packed weights stay as stored; their scales and offsets are read by the same rule.
+        return is_fractional_q4_key(key)
 
     @override
     @classmethod
@@ -478,17 +562,13 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
         backend: BackendName = "huggingface",
         checkpoint_quantization: str | None = None,
     ) -> Self:
-        # This loader never builds the explicit additive mask; refuse it rather than ignore it.
-        if use_attention_mask:
-            raise ValueError(f"{cls.__name__} does not support use_attention_mask=True.")
         return cls.from_hf_memory_efficient(
             huggingface_model_id_or_path,
             max_context_length=max_context_length,
             target_dtype=target_dtype,
             mmap_path=mmap_path,
             num_layers=num_layers,
-            hf_config_attr="text_config",
-            hf_state_dict_prefix="model.language_model.",
+            use_attention_mask=use_attention_mask,
             backend=backend,
             checkpoint_quantization=checkpoint_quantization,
         )
@@ -507,154 +587,55 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
         disable_embedding_quantization: bool = False,
         use_attention_mask: bool = False,
         backend: BackendName = "huggingface",
+        stream_weights: bool = False,
         checkpoint_quantization: str | None = None,
     ) -> Self:
-        """Load text decoder weights shard-by-shard, skipping the vision encoder.
+        """Load the text decoder's weights shard-by-shard, as the base loader does.
 
         ``checkpoint_quantization`` (``fractional_q4``) imports a packed checkpoint's 4-bit
         weights unchanged instead of reading float weights; it must match the checkpoint's
         ``quantization_config.quant_method``.
-
-        With ``mmap_path``, the shared tensors and each layer's tensors are written to
-        ``<mmap_path>/shared.safetensors`` and ``<mmap_path>/layer_<i>.safetensors`` and assigned
-        back as views of the mapped files, as the base loader does, so the loaded weights are
-        pages the OS can evict rather than anonymous memory.
 
         Raises:
             ValueError: if ``use_attention_mask`` is set (this loader never builds the explicit
                 additive mask, so it refuses rather than ignores it), or if
                 ``checkpoint_quantization`` and the checkpoint disagree.
         """
-        import re
-
-        # This loader never builds the explicit additive mask; refuse it rather than ignore it.
         if use_attention_mask:
             raise ValueError(f"{cls.__name__} does not support use_attention_mask=True.")
-        model_dir = get_backend(backend).snapshot(
-            resolve_download_id(huggingface_model_id_or_path, backend),
-            allow_patterns=["*.safetensors", "*.safetensors.index.json", "config.json"],
+        _check_checkpoint_quantization(
+            huggingface_model_id_or_path, backend, checkpoint_quantization
         )
-
-        with open(os.path.join(model_dir, "config.json")) as config_file:
-            raw = json.load(config_file)
-        declared = checkpoint_quant_method(raw)
-        if declared != checkpoint_quantization:
-            raise ValueError(
-                f"{huggingface_model_id_or_path} declares quantization_config.quant_method "
-                f"{declared!r}, but the loader was asked for {checkpoint_quantization!r}. A packed "
-                "fractional_q4 checkpoint exports with --compression native_quantized, any other "
-                "Muse Glimmer checkpoint with a preset that reads float weights."
-            )
-        cfg_dict = raw.get(hf_config_attr, raw) if hf_config_attr else raw
-        hf_config = SimpleNamespace(**cfg_dict) if isinstance(cfg_dict, dict) else cfg_dict
-
-        config = cls._get_reauthored_config(hf_config, max_context_length, num_layers=num_layers)
-        model = cls(config=config, model_device="meta")
-        model.to(dtype=target_dtype)
-        if checkpoint_quantization is not None:
-            if getattr(config, "tie_word_embeddings", False):
-                raise NotImplementedError("fractional_q4 import of tied embeddings")
-            replace_with_fractional_q4(
-                model, _fractional_q4_module_names(config.num_hidden_layers), target_dtype
-            )
-
-        def read(key_to_file: dict[str, str]) -> dict[str, torch.Tensor]:
-            """Tensors for ``key_to_file``: float tensors cast to ``target_dtype``, and each packed
-            module's three tensors as its ``quantized_data`` / ``scale`` / ``minval`` buffers."""
-            if checkpoint_quantization is None:
-                return load_tensors_for_keys(key_to_file, target_dtype)
-            packed = {k: p for k, p in key_to_file.items() if is_fractional_q4_key(k)}
-            plain = {k: p for k, p in key_to_file.items() if k not in packed}
-            tensors = load_tensors_for_keys(plain, target_dtype)
-            packed_tensors = load_tensors_for_keys(
-                packed, target_dtype, keep_uncast=is_fractional_q4_key
-            )
-            tensors.update(fractional_q4_state_dict(packed_tensors, target_dtype))
-            return tensors
-
-        safetensors_files = resolve_safetensors_files(model_dir)
-
-        # Build key index with Muse Glimmer's actual key layout:
-        #   model.language_model.layers.N.*  → per-layer
-        #   model.language_model.embed_tokens.weight, .norm.weight → shared
-        #   lm_head.weight → shared (no prefix)
-        #   model.vision_* → skip
-        layer_pattern = re.compile(r"model\.language_model\.layers\.(\d+)\.")
-        from safetensors import safe_open
-
-        per_layer: dict[int, dict[str, str]] = {}
-        shared: dict[str, str] = {}
-        for path in safetensors_files:
-            with safe_open(path, framework="pt", device="cpu") as f:
-                for key in f.keys():  # noqa: SIM118
-                    if key.startswith("model.vision_tower.") or key.startswith("model.vision_"):
-                        continue
-                    match = layer_pattern.match(key)
-                    if match:
-                        layer_idx = int(match.group(1))
-                        if num_layers is not None and layer_idx >= num_layers:
-                            continue
-                        per_layer.setdefault(layer_idx, {})[key] = path
-                    else:
-                        shared[key] = path
-
-        # Load shared params (embed_tokens, norm, lm_head)
-        shared_dict = read(shared)
-        # Normalize keys: strip "model.language_model." prefix where present
-        normalized: dict[str, torch.Tensor] = {}
-        prefix = "model.language_model."
-        for k, v in shared_dict.items():
-            if k.startswith(prefix):
-                normalized["model." + k[len(prefix) :]] = v
-            else:
-                normalized[k] = v
-        del shared_dict
-        if mmap_path is not None:
-            os.makedirs(mmap_path, exist_ok=True)
-            _save_and_mmap_safetensors(
-                model, normalized, os.path.join(mmap_path, "shared.safetensors")
-            )
-        else:
-            model.load_state_dict(normalized, assign=True, strict=False)
-        del normalized
-        gc.collect()
-
-        # Load one layer at a time
-        for layer_idx in sorted(per_layer.keys()):
-            layer_key_to_file = per_layer.pop(layer_idx)
-            layer_sd = read(layer_key_to_file)
-            del layer_key_to_file
-            if mmap_path is not None:
-                # Strip "model.language_model.layers.N." → keys relative to the layer module.
-                layer_prefix = f"{prefix}layers.{layer_idx}."
-                relative = {k.removeprefix(layer_prefix): v for k, v in layer_sd.items()}
-                del layer_sd
-                _save_and_mmap_safetensors(
-                    model.model.layers[layer_idx],
-                    relative,
-                    os.path.join(mmap_path, f"layer_{layer_idx}.safetensors"),
-                )
-                del relative
-            else:
-                # Strip prefix → "layers.N.*", then add "model." → "model.layers.N.*"
-                remapped = {"model." + k[len(prefix) :]: v for k, v in layer_sd.items()}
-                del layer_sd
-                model.load_state_dict(remapped, assign=True, strict=False)
-                del remapped
-            gc.collect()
-
-        # qk_norm has no checkpoint weights — initialize to ones (identity RMSNorm)
-        for layer in model.model.layers:
-            layer.self_attn.qk_norm.weight = nn.Parameter(
-                torch.ones(model.config.head_dim, dtype=target_dtype)
-            )
-
-        meta_params = [n for n, p in model.named_parameters() if p.is_meta]
-        meta_params += [n for n, b in model.named_buffers() if b.is_meta]
-        if meta_params:
-            raise RuntimeError(f"Parameters not loaded: {meta_params}")
-
+        model = super().from_hf_memory_efficient(
+            huggingface_model_id_or_path,
+            max_context_length=max_context_length,
+            target_dtype=target_dtype,
+            mmap_path=mmap_path,
+            num_layers=num_layers,
+            hf_config_attr=hf_config_attr,
+            hf_state_dict_prefix=hf_state_dict_prefix,
+            disable_embedding_quantization=disable_embedding_quantization,
+            use_attention_mask=use_attention_mask,
+            backend=backend,
+            stream_weights=stream_weights,
+            checkpoint_quantization=checkpoint_quantization,
+        )
+        meta_buffers = [name for name, buffer in model.named_buffers() if buffer.is_meta]
+        if meta_buffers:
+            raise RuntimeError(f"Parameters not loaded: {meta_buffers}")
         return model
+
+    @override
+    def _prepare_checkpoint_quantization(
+        self, checkpoint_quantization: str | None, target_dtype: torch.dtype
+    ) -> None:
+        if checkpoint_quantization is None:
+            return
+        if getattr(self.config, "tie_word_embeddings", False):
+            raise NotImplementedError("fractional_q4 import of tied embeddings")
+        replace_with_fractional_q4(
+            self, _fractional_q4_module_names(self.config.num_hidden_layers), target_dtype
+        )
 
     @override
     def _init_model(self, config) -> None:
@@ -837,27 +818,26 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
         return {MAIN_GRAPH_NAME: shapes}
 
     @override
+    def _mutate_shared_state_dict(self, state_dict: dict[str, torch.Tensor]) -> None:
+        # Names the shared keys and imports their packed form, before the loader writes them.
+        _normalize_text_keys(state_dict)
+        _convert_fractional_q4(state_dict, self.model.norm.weight.dtype)
+
+    @override
     def _mutate_state_dict(self: Self, state_dict: dict[str, torch.Tensor]) -> None:
-        # Keys arrive in one of two forms:
-        # (a) Raw: "model.language_model.layers.0.self_attn.q_proj.weight"
-        # (b) Already-stripped by from_hf_memory_efficient: "layers.0.self_attn.q_proj.weight"
-        # Normalize all to "model.layers.N.*" / "model.embed_tokens.*" / "lm_head.*"
-        prefix = "model.language_model."
-        keys = list(state_dict.keys())
-        for key in keys:
-            if key.startswith("model.vision_tower.") or key.startswith("model.vision_"):
-                del state_dict[key]
-            elif key.startswith(prefix):
-                state_dict["model." + key[len(prefix) :]] = state_dict.pop(key)
-            elif (
-                key.startswith("layers.") or key.startswith("norm.") or key == "embed_tokens.weight"
-            ):
-                state_dict["model." + key] = state_dict.pop(key)
+        # Called per layer (`layers.<i>.*`, prefix stripped) and with a full state dict.
+        dtype = self.model.norm.weight.dtype
+        self._mutate_shared_state_dict(state_dict)
+        _identity_qk_norm(state_dict, self.config.head_dim, dtype)
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
-        super().load_state_dict(state_dict, strict=strict, assign=assign)
+        # Every load path lands here. Normalizes a copy, leaving the caller's dict as it was.
+        state_dict = dict(state_dict)
+        self._mutate_shared_state_dict(state_dict)
+        result = super().load_state_dict(state_dict, strict=strict, assign=assign)
         if getattr(self.config, "tie_word_embeddings", False):
             self.lm_head.weight = self.model.embed_tokens.weight
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -1077,6 +1057,8 @@ class MuseGlimmerForCausalLMEmbeddings(BaseForCausalLM):
     """
 
     _HF_MODEL_CLASS = None
+    # lm_head sits at the checkpoint root, outside model.language_model.
+    _extra_hf_shared_keys = ["lm_head.weight"]
 
     @classmethod
     @override
@@ -1118,94 +1100,42 @@ class MuseGlimmerForCausalLMEmbeddings(BaseForCausalLM):
         hf_config_attr: str | None = "text_config",
         hf_state_dict_prefix: str = "model.language_model.",
         disable_embedding_quantization: bool = False,
+        use_attention_mask: bool = False,
         backend: BackendName = "huggingface",
+        stream_weights: bool = False,
+        checkpoint_quantization: str | None = None,
     ) -> Self:
-        """Load text decoder weights shard-by-shard, skipping vision encoder and embed_tokens."""
-        import re
+        """Load the text decoder as :meth:`BaseForCausalLM.from_hf_memory_efficient` does, then drop
+        ``embed_tokens``: the VLM pipeline embeds the tokens itself.
 
-        model_dir = get_backend(backend).snapshot(
-            resolve_download_id(huggingface_model_id_or_path, backend),
-            allow_patterns=["*.safetensors", "*.safetensors.index.json", "config.json"],
-        )
-
-        with open(os.path.join(model_dir, "config.json")) as f:
-            raw = json.load(f)
-        refuse_import_only_checkpoint(raw, f"{cls.__name__} (the VLM text decoder)")
-        cfg_dict = raw.get(hf_config_attr, raw) if hf_config_attr else raw
-        hf_config = SimpleNamespace(**cfg_dict) if isinstance(cfg_dict, dict) else cfg_dict
-
-        config = cls._get_reauthored_config(hf_config, max_context_length, num_layers=num_layers)
-        model = cls(config=config, model_device="meta")
-        model.to(dtype=target_dtype)
-
-        safetensors_files = resolve_safetensors_files(model_dir)
-
-        layer_pattern = re.compile(r"model\.language_model\.layers\.(\d+)\.")
-        from safetensors import safe_open
-
-        per_layer: dict[int, dict[str, str]] = {}
-        shared: dict[str, str] = {}
-        for path in safetensors_files:
-            with safe_open(path, framework="pt", device="cpu") as f:
-                for key in f.keys():  # noqa: SIM118
-                    if key.startswith("model.vision_tower.") or key.startswith("model.vision_"):
-                        continue
-                    match = layer_pattern.match(key)
-                    if match:
-                        layer_idx = int(match.group(1))
-                        if num_layers is not None and layer_idx >= num_layers:
-                            continue
-                        per_layer.setdefault(layer_idx, {})[key] = path
-                    else:
-                        shared[key] = path
-
-        # Load shared params (norm, lm_head — embed_tokens dropped below)
-        shared_dict = load_tensors_for_keys(shared, target_dtype)
-        normalized: dict[str, torch.Tensor] = {}
-        prefix = "model.language_model."
-        for k, v in shared_dict.items():
-            if k.startswith(prefix):
-                normalized["model." + k[len(prefix) :]] = v
-            else:
-                normalized[k] = v
-        del shared_dict
-
-        # Drop embed_tokens or promote to lm_head.weight for tied embeddings
-        for k in list(normalized.keys()):
-            if "embed_tokens" in k:
-                if getattr(config, "tie_word_embeddings", False):
-                    normalized["lm_head.weight"] = normalized.pop(k)
-                else:
-                    del normalized[k]
-
-        model.load_state_dict(normalized, assign=True, strict=False)
-        del normalized
-        gc.collect()
-
-        # Load one layer at a time
-        for layer_idx in sorted(per_layer.keys()):
-            layer_key_to_file = per_layer.pop(layer_idx)
-            layer_sd = load_tensors_for_keys(layer_key_to_file, target_dtype)
-            del layer_key_to_file
-            remapped: dict[str, torch.Tensor] = {}
-            for k, v in layer_sd.items():
-                remapped["model." + k[len(prefix) :]] = v
-            del layer_sd
-            model.load_state_dict(remapped, assign=True, strict=False)
-            del remapped
-            gc.collect()
-
-        # qk_norm has no checkpoint weights — initialize to ones (identity RMSNorm)
-        for layer in model.model.layers:
-            layer.self_attn.qk_norm.weight = nn.Parameter(
-                torch.ones(model.config.head_dim, dtype=target_dtype)
+        Raises:
+            ValueError: if ``use_attention_mask`` or ``checkpoint_quantization`` is set (this
+                variant builds no explicit mask and reads float weights only), or if the
+                checkpoint declares packed weights.
+        """
+        if use_attention_mask:
+            raise ValueError(f"{cls.__name__} does not support use_attention_mask=True.")
+        if checkpoint_quantization is not None:
+            raise ValueError(
+                f"{cls.__name__} reads float weights only; got checkpoint_quantization="
+                f"{checkpoint_quantization!r}."
             )
-
-        meta_params = [n for n, p in model.named_parameters() if p.is_meta]
-        if meta_params:
-            raise RuntimeError(f"Parameters not loaded: {meta_params}")
-
-        return model
+        refuse_import_only_checkpoint(
+            _read_checkpoint_config(huggingface_model_id_or_path, backend),
+            f"{cls.__name__} (the VLM text decoder)",
+        )
+        return super().from_hf_memory_efficient(
+            huggingface_model_id_or_path,
+            max_context_length=max_context_length,
+            target_dtype=target_dtype,
+            mmap_path=mmap_path,
+            num_layers=num_layers,
+            hf_config_attr=hf_config_attr,
+            hf_state_dict_prefix=hf_state_dict_prefix,
+            disable_embedding_quantization=disable_embedding_quantization,
+            backend=backend,
+            stream_weights=stream_weights,
+        )
 
     @override
     def _init_model(self, config) -> None:
@@ -1264,20 +1194,8 @@ class MuseGlimmerForCausalLMEmbeddings(BaseForCausalLM):
         }
 
     @override
-    def _mutate_state_dict(self: Self, state_dict: dict[str, torch.Tensor]) -> None:
-        # Normalize keys — same two-form handling as MuseGlimmerForCausalLM
-        prefix = "model.language_model."
-        keys = list(state_dict.keys())
-        for key in keys:
-            if key.startswith("model.vision_tower.") or key.startswith("model.vision_"):
-                del state_dict[key]
-            elif key.startswith(prefix):
-                state_dict["model." + key[len(prefix) :]] = state_dict.pop(key)
-            elif (
-                key.startswith("layers.") or key.startswith("norm.") or key == "embed_tokens.weight"
-            ):
-                state_dict["model." + key] = state_dict.pop(key)
-
+    def _mutate_shared_state_dict(self, state_dict: dict[str, torch.Tensor]) -> None:
+        _normalize_text_keys(state_dict)
         # Drop embed_tokens or promote to lm_head.weight for tied embeddings
         for k in list(state_dict.keys()):
             if "embed_tokens" in k:
@@ -1285,3 +1203,14 @@ class MuseGlimmerForCausalLMEmbeddings(BaseForCausalLM):
                     state_dict["lm_head.weight"] = state_dict.pop(k)
                 else:
                     del state_dict[k]
+
+    @override
+    def _mutate_state_dict(self: Self, state_dict: dict[str, torch.Tensor]) -> None:
+        self._mutate_shared_state_dict(state_dict)
+        _identity_qk_norm(state_dict, self.config.head_dim, self.model.norm.weight.dtype)
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        # Normalizes a copy, leaving the caller's dict as it was.
+        state_dict = dict(state_dict)
+        self._mutate_shared_state_dict(state_dict)
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)

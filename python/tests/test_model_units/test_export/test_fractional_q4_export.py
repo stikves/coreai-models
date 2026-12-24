@@ -79,8 +79,7 @@ def int4_export(tmp_path_factory):
     root = tmp_path_factory.mktemp("int4_export")
     config = tiny_int4_config()
     tensors = save_tiny_int4_checkpoint(root / "checkpoint", config)
-    with pytest.MonkeyPatch.context() as patch:
-        model = load_int4_model(root / "checkpoint", patch, torch.float16)
+    model = load_int4_model(root / "checkpoint", torch.float16)
     packed: list[int] = []
     real_memo = macos.packed_constant_memo
 
