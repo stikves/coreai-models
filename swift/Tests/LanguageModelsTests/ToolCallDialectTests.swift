@@ -187,6 +187,24 @@ struct ToolCallDialectTests {
         #expect(read?.args == #"{"path":"a.py","offset":1.0,"limit":20}"#)
     }
 
+    @Test("JSON arguments under an escaped key name keep the model's text")
+    func jsonArgumentsUnderEscapedKeyAsWritten() {
+        let input = #"<tool_call>{"name": "f", "\u0061rguments": {"b": 1.0, "a": "x/y"}}</tool_call>"#
+        let call = firstToolCall(runParser(input, open: "<tool_call>", close: "</tool_call>", format: .json))
+        #expect(call?.args == #"{"b": 1.0, "a": "x/y"}"#)
+    }
+
+    @Test("A repeated arguments key is re-encoded from the decoded value")
+    func jsonRepeatedArgumentsKeyReencoded() throws {
+        let body = #"{"name": "f", "arguments": {"a": 1}, "arguments": {"b": 2}}"#
+        let input = "<tool_call>\(body)</tool_call>"
+        let call = firstToolCall(runParser(input, open: "<tool_call>", close: "</tool_call>", format: .json))
+        let whole = try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any]
+        let expected = whole?["arguments"] as? NSDictionary
+        let actual = try JSONSerialization.jsonObject(with: Data((call?.args ?? "").utf8)) as? NSDictionary
+        #expect(actual != nil && actual == expected)
+    }
+
     @Test("A Mistral array keeps each call's arguments as written")
     func jsonArrayArgumentsAsWritten() {
         let input = #"[{"name":"b","arguments":{"z":1,"a":"/x"}},{"name":"c","arguments":{"k":2.0}}]"#

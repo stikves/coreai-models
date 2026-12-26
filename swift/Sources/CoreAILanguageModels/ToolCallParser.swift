@@ -3,6 +3,7 @@
 // Use of this source code is governed by a BSD-3-clause license that can
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
+import CoreAIShared
 import Foundation
 import Tokenizers
 
@@ -285,35 +286,36 @@ public struct ToolCallParser: Sendable {
         if trimmed.hasPrefix("["),
             let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
         {
-            // Every element is an object here (or the decode above fails), so text element i is object i.
-            let elements = RawJSON.arrayElements(of: trimmed)
             return array.enumerated().compactMap { index, obj in
-                makeJSONToolCallEvent(from: obj, rawObject: index < elements.count ? elements[index] : nil)
+                makeJSONToolCallEvent(
+                    from: obj,
+                    rawArguments: JSONSourceText.text(
+                        at: [JSONSourceText.Key.element(index), JSONSourceText.Key.member("arguments")], in: trimmed))
             }
         }
 
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            return makeJSONToolCallEvent(from: obj, rawObject: trimmed).map { [$0] } ?? []
+            let rawArguments = JSONSourceText.text(at: [JSONSourceText.Key.member("arguments")], in: trimmed)
+            return makeJSONToolCallEvent(from: obj, rawArguments: rawArguments).map { [$0] } ?? []
         }
 
         return []
     }
 
-    /// `rawObject` is the model's text for the call object. Its `arguments` value is passed on as written when
-    /// it is a JSON object, so key order, `/` and number spelling are the model's. The object is re-encoded only
-    /// when the text cannot give it back (no raw text, or the key is spelled with escapes). A string `arguments`
-    /// passes through decoded, as before.
-    private static func makeJSONToolCallEvent(from obj: [String: Any], rawObject: String?) -> Event? {
+    /// `rawArguments` is the model's text for the call's `arguments` value. When it is a JSON object it is passed on
+    /// as written, so key order, `/` and number spelling are the model's. The object is re-encoded only when the
+    /// text cannot give it back (no raw text, or `arguments` appears more than once in the call). A string
+    /// `arguments` passes through decoded, as before.
+    private static func makeJSONToolCallEvent(from obj: [String: Any], rawArguments: String?) -> Event? {
         guard let name = obj["name"] as? String else { return nil }
 
         let argsJSON: String
         if let argsDict = obj["arguments"] as? [String: Any] {
-            if let raw = rawObject.flatMap({ RawJSON.memberValue(of: $0, key: "arguments") }),
-                raw.hasPrefix("{"), RawJSON.isJSON(raw)
-            {
+            if let raw = rawArguments, raw.hasPrefix("{"), JSONSourceText.isJSON(raw) {
                 argsJSON = raw
             } else {
-                // No key order to recover here: `[String: Any]` has none. Only reached for escaped keys.
+                // No key order to recover here: `[String: Any]` has none.
+                // Only reached when `arguments` appears more than once.
                 argsJSON =
                     (try? JSONSerialization.data(withJSONObject: argsDict, options: [.withoutEscapingSlashes]))
                     .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
@@ -344,7 +346,7 @@ public struct ToolCallParser: Sendable {
             let name = nsString.substring(with: match.range(at: 1))
             let body = nsString.substring(with: match.range(at: 2))
             // ATEM has no JSON of its own to pass on, so the arguments are encoded here, in the order written.
-            let argsJSON = RawJSON.object(parseATEMParameters(from: body))
+            let argsJSON = JSONSourceText.object(parseATEMParameters(from: body))
             let callId = "call_\(UUID().uuidString.prefix(8).lowercased())"
             return .toolCall(id: callId, name: name, argsJSON: argsJSON)
         }
@@ -363,7 +365,7 @@ public struct ToolCallParser: Sendable {
             guard match.numberOfRanges >= 3 else { continue }
             let key = nsBody.substring(with: match.range(at: 1))
             let rawValue = nsBody.substring(with: match.range(at: 2))
-            RawJSON.setMember(&members, key, RawJSON.scalar(coerceATEMValue(rawValue)))
+            JSONSourceText.setMember(&members, key, JSONSourceText.scalar(coerceATEMValue(rawValue)))
         }
         return members
     }
@@ -425,7 +427,7 @@ public struct ToolCallParser: Sendable {
             guard match.numberOfRanges >= 3 else { return nil }
             let name = nsString.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
             let body = nsString.substring(with: match.range(at: 2))
-            let argsJSON = RawJSON.object(parseXMLFunctionParameters(from: body))
+            let argsJSON = JSONSourceText.object(parseXMLFunctionParameters(from: body))
             let callId = "call_\(UUID().uuidString.prefix(8).lowercased())"
             return .toolCall(id: callId, name: name, argsJSON: argsJSON)
         }
@@ -444,7 +446,7 @@ public struct ToolCallParser: Sendable {
         for match in matches where match.numberOfRanges >= 3 {
             let key = nsBody.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
             let value = nsBody.substring(with: match.range(at: 2))
-            RawJSON.setMember(&members, key, coerceXMLFunctionValue(value))
+            JSONSourceText.setMember(&members, key, coerceXMLFunctionValue(value))
         }
         return members
     }
@@ -453,163 +455,10 @@ public struct ToolCallParser: Sendable {
     /// is a scalar coerced to its JSON-schema type.
     private func coerceXMLFunctionValue(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("[") || trimmed.hasPrefix("{"), RawJSON.isJSON(trimmed) {
+        if trimmed.hasPrefix("[") || trimmed.hasPrefix("{"), JSONSourceText.isJSON(trimmed) {
             return trimmed
         }
-        return RawJSON.scalar(coerceATEMValue(trimmed))
-    }
-}
-
-// MARK: - Raw JSON
-
-/// Byte-level reads and writes of JSON text for the parsers. `RawJSON.memberValue` and `arrayElements` return the
-/// model's own bytes, without decoding or re-encoding them, so a call's arguments keep the key order, the `/`
-/// and the number spelling the model wrote. Only the writers here build text, and they keep the order they are given.
-enum RawJSON {
-    /// The raw text of the value of `key` in the object `object`, or nil. The last duplicate wins, as
-    /// `JSONSerialization` decodes it. A key spelled with escapes does not match.
-    static func memberValue(of object: String, key: String) -> String? {
-        let bytes = Array(object.utf8)
-        var index = skipSpace(bytes, 0)
-        guard index < bytes.count, bytes[index] == UInt8(ascii: "{") else { return nil }
-        index += 1
-        var found: String?
-        while index < bytes.count {
-            index = skipSpace(bytes, index)
-            guard index < bytes.count, bytes[index] == UInt8(ascii: "\""), let keyEnd = stringEnd(bytes, index)
-            else { break }
-            let keyBytes = bytes[(index + 1)..<(keyEnd - 1)]
-            index = skipSpace(bytes, keyEnd)
-            guard index < bytes.count, bytes[index] == UInt8(ascii: ":") else { break }
-            index = skipSpace(bytes, index + 1)
-            guard let end = valueEnd(bytes, index) else { break }
-            if keyBytes.elementsEqual(key.utf8) {
-                found = String(decoding: bytes[index..<end], as: UTF8.self)
-            }
-            index = skipSpace(bytes, end)
-            guard index < bytes.count, bytes[index] == UInt8(ascii: ",") else { break }
-            index += 1
-        }
-        return found
-    }
-
-    /// The raw texts of the elements of the array `array`, in order. Empty when `array` is not an array.
-    static func arrayElements(of array: String) -> [String] {
-        let bytes = Array(array.utf8)
-        var index = skipSpace(bytes, 0)
-        guard index < bytes.count, bytes[index] == UInt8(ascii: "[") else { return [] }
-        index += 1
-        var elements: [String] = []
-        while index < bytes.count {
-            index = skipSpace(bytes, index)
-            guard index < bytes.count, bytes[index] != UInt8(ascii: "]"), let end = valueEnd(bytes, index)
-            else { break }
-            elements.append(String(decoding: bytes[index..<end], as: UTF8.self))
-            index = skipSpace(bytes, end)
-            guard index < bytes.count, bytes[index] == UInt8(ascii: ",") else { break }
-            index += 1
-        }
-        return elements
-    }
-
-    /// True when `text` parses as JSON.
-    static func isJSON(_ text: String) -> Bool {
-        (try? JSONSerialization.jsonObject(with: Data(text.utf8))) != nil
-    }
-
-    /// A JSON string literal for `text`, with `/` left unescaped.
-    static func string(_ text: String) -> String {
-        // JSONSerialization writes a one-element array; the brackets are the array's, not the string's.
-        guard
-            let data = try? JSONSerialization.data(withJSONObject: [text], options: [.withoutEscapingSlashes]),
-            let encoded = String(data: data, encoding: .utf8), encoded.count >= 2
-        else { return "\"\"" }
-        return String(encoded.dropFirst().dropLast())
-    }
-
-    /// JSON text for a scalar the parsers coerced: a string, a number or a boolean.
-    static func scalar(_ value: Any) -> String {
-        if let text = value as? String { return string(text) }
-        guard
-            let data = try? JSONSerialization.data(
-                withJSONObject: value, options: [.fragmentsAllowed, .withoutEscapingSlashes]),
-            let text = String(data: data, encoding: .utf8)
-        else { return "null" }
-        return text
-    }
-
-    /// A JSON object from `members`, in that order, each value already JSON text. Compact, as `JSONSerialization` writes.
-    static func object(_ members: [(key: String, json: String)]) -> String {
-        "{" + members.map { string($0.key) + ":" + $0.json }.joined(separator: ",") + "}"
-    }
-
-    /// Sets `key` to `json`: replaces the value of an existing key in place, else appends it.
-    static func setMember(_ members: inout [(key: String, json: String)], _ key: String, _ json: String) {
-        if let index = members.firstIndex(where: { $0.key == key }) {
-            members[index].json = json
-        } else {
-            members.append((key: key, json: json))
-        }
-    }
-
-    /// JSON whitespace: space, tab, line feed, carriage return.
-    private static let whitespace: [UInt8] = [0x20, 0x09, 0x0A, 0x0D]
-    /// What ends a bare number, `true`, `false` or `null`.
-    private static let delimiters: [UInt8] = [UInt8(ascii: ","), UInt8(ascii: "}"), UInt8(ascii: "]")] + whitespace
-
-    private static func skipSpace(_ bytes: [UInt8], _ start: Int) -> Int {
-        var index = start
-        while index < bytes.count, whitespace.contains(bytes[index]) { index += 1 }
-        return index
-    }
-
-    /// The index just past the string that opens at `start`, or nil when it never closes.
-    private static func stringEnd(_ bytes: [UInt8], _ start: Int) -> Int? {
-        var index = start + 1
-        while index < bytes.count {
-            switch bytes[index] {
-            case UInt8(ascii: "\\"): index += 2
-            case UInt8(ascii: "\""): return index + 1
-            default: index += 1
-            }
-        }
-        return nil
-    }
-
-    /// The index just past the JSON value that starts at `start`, or nil when no complete value starts there.
-    private static func valueEnd(_ bytes: [UInt8], _ start: Int) -> Int? {
-        guard start < bytes.count else { return nil }
-        switch bytes[start] {
-        case UInt8(ascii: "\""):
-            return stringEnd(bytes, start)
-        case UInt8(ascii: "{"), UInt8(ascii: "["):
-            var depth = 0
-            var index = start
-            while index < bytes.count {
-                switch bytes[index] {
-                case UInt8(ascii: "\""):
-                    guard let end = stringEnd(bytes, index) else { return nil }
-                    index = end
-                    continue
-                case UInt8(ascii: "{"), UInt8(ascii: "["):
-                    depth += 1
-                case UInt8(ascii: "}"), UInt8(ascii: "]"):
-                    depth -= 1
-                    if depth == 0 { return index + 1 }
-                default:
-                    break
-                }
-                index += 1
-            }
-            return nil
-        default:
-            // A number, `true`, `false` or `null`: up to the next delimiter.
-            var index = start
-            while index < bytes.count, !delimiters.contains(bytes[index]) {
-                index += 1
-            }
-            return index > start ? index : nil
-        }
+        return JSONSourceText.scalar(coerceATEMValue(trimmed))
     }
 }
 

@@ -3,6 +3,7 @@
 // Use of this source code is governed by a BSD-3-clause license that can
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
+import CoreAIShared
 import Foundation
 import Tokenizers
 
@@ -224,50 +225,12 @@ public struct ToolHistoryRendering: Sendable, Equatable {
         if arguments.allSatisfy(\.isWhitespace) {
             args = "{}"
         } else if (try? JSONSerialization.jsonObject(with: Data(arguments.utf8), options: [.fragmentsAllowed])) != nil {
-            args = Self.pythonStyleJSON(arguments)
+            args = JSONSourceText.pythonStyle(arguments)
         } else {
-            args = RawJSON.string(arguments)
+            args = JSONSourceText.string(arguments)
         }
-        return callMarkers.open + "\n" + "{\"name\": " + RawJSON.string(name) + ", \"arguments\": " + args
+        return callMarkers.open + "\n" + "{\"name\": " + JSONSourceText.string(name) + ", \"arguments\": " + args
             + "}\n" + callMarkers.close
-    }
-
-    /// Re-spaces a JSON document as Python's `json.dumps` does (`", "` and `": "`), keeping key order and
-    /// the bytes of every string. `{"path":"a.py"}` becomes `{"path": "a.py"}`.
-    ///
-    /// Walks Unicode scalars, not `Character`s: a `"` followed by a combining mark is one `Character` that is
-    /// not equal to `"`, which would lose track of where strings start and end.
-    public static func pythonStyleJSON(_ json: String) -> String {
-        var out = String.UnicodeScalarView()
-        var inString = false
-        var escaped = false
-        for scalar in json.unicodeScalars {
-            if inString {
-                out.append(scalar)
-                if escaped {
-                    escaped = false
-                } else if scalar == "\\" {
-                    escaped = true
-                } else if scalar == "\"" {
-                    inString = false
-                }
-                continue
-            }
-            switch scalar {
-            case "\"":
-                inString = true
-                out.append(scalar)
-            case ",":
-                out.append(contentsOf: ", ".unicodeScalars)
-            case ":":
-                out.append(contentsOf: ": ".unicodeScalars)
-            case " ", "\t", "\n", "\r":
-                break
-            default:
-                out.append(scalar)
-            }
-        }
-        return String(out)
     }
 
     /// Rewrites the template messages the callers built, before the tools injection.
