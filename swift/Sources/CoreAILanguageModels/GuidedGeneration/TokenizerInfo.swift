@@ -75,43 +75,116 @@ public final class TokenizerInfo {
 
 // MARK: - Vocabulary Caching
 
-/// Cache for tokenizer info to avoid repeated vocabulary extraction
-public actor TokenizerInfoCache {
-    private var cache: [String: TokenizerInfo] = [:]
+/// Everything a `TokenizerInfo` is built from. Equal keys give the same `TokenizerInfo`.
+///
+/// Stop ids compare as a set (sorted, without repeats), and an empty list is the same as nil: both
+/// let xgrammar detect them.
+struct TokenizerInfoKey: Hashable, Sendable {
+    let vocabulary: [String]
+    let vocabType: VocabularyType
+    let addPrefixSpace: Bool
+    let stopTokenIds: [Int32]?
 
-    public init() {}
+    init(vocabulary: [String], vocabType: VocabularyType, stopTokenIds: [Int32]?, addPrefixSpace: Bool) {
+        self.vocabulary = vocabulary
+        self.vocabType = vocabType
+        self.addPrefixSpace = addPrefixSpace
+        self.stopTokenIds = stopTokenIds.flatMap { ids in ids.isEmpty ? nil : Array(Set(ids)).sorted() }
+    }
+}
 
-    /// Get or create tokenizer info for a model
-    ///
-    /// - Parameters:
-    ///   - modelName: Name of the model (e.g., "Qwen/Qwen2.5-1.5B")
-    ///   - vocabulary: The vocabulary array
-    /// - Returns: Cached or newly created TokenizerInfo
+/// Shared cache of `TokenizerInfo`, which holds the whole vocabulary handed to xgrammar. Every guided
+/// session (the constrained strategies and the pipelined engine) builds through it, so a request whose
+/// vocabulary and stop set were seen before reuses the object built then.
+///
+/// Holds at most `maxEntries` keys and evicts the least recently used one. A server sees many stop sets,
+/// so the bound keeps memory from growing with them.
+public final class TokenizerInfoCache: @unchecked Sendable {
+    /// The number of distinct keys kept. The only place this bound lives.
+    static let maxEntries = 8
+
+    /// The cache the guided-generation sessions use.
+    public static let shared = TokenizerInfoCache()
+
+    private let lock = NSLock()
+    private let capacity: Int
+    private var entries: [TokenizerInfoKey: TokenizerInfo] = [:]
+    /// Keys in use order, least recently used first.
+    private var recency: [TokenizerInfoKey] = []
+
+    public init() {
+        self.capacity = Self.maxEntries
+    }
+
+    init(maxEntries: Int) {
+        precondition(maxEntries > 0, "A TokenizerInfoCache needs room for at least one entry")
+        self.capacity = maxEntries
+    }
+
+    /// The cached `TokenizerInfo` for this vocabulary and stop set, built on first use.
+    public func tokenizerInfo(
+        vocabulary: [String],
+        vocabType: VocabularyType = .byteLevel,
+        stopTokenIds: [Int32]? = nil,
+        addPrefixSpace: Bool = false
+    ) -> TokenizerInfo {
+        let key = TokenizerInfoKey(
+            vocabulary: vocabulary, vocabType: vocabType, stopTokenIds: stopTokenIds,
+            addPrefixSpace: addPrefixSpace)
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = entries[key] {
+            touch(key)
+            return cached
+        }
+        let info = TokenizerInfo(
+            vocabulary: vocabulary, vocabType: vocabType, stopTokenIds: stopTokenIds,
+            addPrefixSpace: addPrefixSpace)
+        entries[key] = info
+        recency.append(key)
+        if recency.count > capacity {
+            entries[recency.removeFirst()] = nil
+        }
+        return info
+    }
+
+    /// Marks `key` as the most recently used. Call with the lock held.
+    private func touch(_ key: TokenizerInfoKey) {
+        if let index = recency.firstIndex(of: key) {
+            recency.remove(at: index)
+        }
+        recency.append(key)
+    }
+
+    /// Forwards to `tokenizerInfo(vocabulary:vocabType:stopTokenIds:addPrefixSpace:)` with no stop ids.
+    @available(*, deprecated, message: "Use tokenizerInfo(vocabulary:vocabType:) on TokenizerInfoCache.shared.")
     public func getOrCreate(
         modelName: String,
         vocabulary: [String],
         vocabType: VocabularyType = .byteLevel
-    ) -> TokenizerInfo {
-        let cacheKey = "\(modelName)_\(vocabType)_\(vocabulary.count)"
-        if let cached = cache[cacheKey] {
-            return cached
-        }
-
-        let info = TokenizerInfo(
-            vocabulary: vocabulary,
-            vocabType: vocabType
-        )
-        cache[cacheKey] = info
-        return info
+    ) async -> TokenizerInfo {
+        tokenizerInfo(vocabulary: vocabulary, vocabType: vocabType)
     }
 
-    /// Clear the cache
-    public func clear() {
-        cache.removeAll()
+    /// Empties the cache.
+    @available(
+        *, deprecated,
+        message: "Entries are evicted least-recently-used; create a new TokenizerInfoCache to start empty."
+    )
+    public func clear() async {
+        removeAllEntries()
+    }
+
+    /// Empties both tables under the lock. Synchronous, because `NSLock` cannot be taken in an async context.
+    private func removeAllEntries() {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.removeAll()
+        recency.removeAll()
     }
 }
 
-public enum VocabularyType: Sendable, Equatable {
+public enum VocabularyType: Sendable, Hashable {
     case raw
     case byteFallback
     case byteLevel

@@ -33,6 +33,10 @@ public final class CompiledGrammar {
 // MARK: - Grammar Compiler
 
 public final class GrammarCompiler {
+    /// Bound on xgrammar's compiled-grammar cache, in bytes. xgrammar evicts the least recently used
+    /// grammars beyond it. The only place this bound lives.
+    static let maxMemoryBytes: Int64 = 256 * 1024 * 1024
+
     private let handle: OpaquePointer
     private let tokenizerInfo: TokenizerInfo
 
@@ -47,7 +51,8 @@ public final class GrammarCompiler {
             let handle = xgrammar_compiler_create(
                 tokenizerInfo.cHandle,
                 Int32(maxThreads),
-                cacheEnabled
+                cacheEnabled,
+                Self.maxMemoryBytes
             )
         else {
             preconditionFailure("Failed to create xgrammar GrammarCompiler")

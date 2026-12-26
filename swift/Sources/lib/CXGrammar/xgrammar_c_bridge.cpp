@@ -109,7 +109,8 @@ void xgrammar_tokenizer_info_free(XGrammarTokenizerInfo* info) {
 XGrammarCompiler* xgrammar_compiler_create(
     const XGrammarTokenizerInfo* tokenizer_info,
     int max_threads,
-    bool cache_enabled
+    bool cache_enabled,
+    int64_t max_memory_bytes
 ) {
     try {
         if (!tokenizer_info) return nullptr;
@@ -118,7 +119,7 @@ XGrammarCompiler* xgrammar_compiler_create(
             tokenizer_info->cpp_obj,
             max_threads,
             cache_enabled,
-            -1  // unlimited memory
+            max_memory_bytes
         );
 
         return new XGrammarCompiler(std::move(compiler));

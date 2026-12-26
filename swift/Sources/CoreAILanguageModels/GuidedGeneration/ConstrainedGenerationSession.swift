@@ -83,7 +83,7 @@ public struct ConstrainedGenerationSession: ~Copyable {
     ) throws {
         try Self.validateJSONSchema(jsonSchema)
         try Self.validateMaxWhitespaceCount(maxWhitespaceCount)
-        let tokenizerInfo = TokenizerInfo(
+        let tokenizerInfo = TokenizerInfoCache.shared.tokenizerInfo(
             vocabulary: vocabulary,
             vocabType: vocabType,
             stopTokenIds: stopTokenIds

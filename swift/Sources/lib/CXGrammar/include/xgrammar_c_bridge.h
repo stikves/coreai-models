@@ -56,11 +56,12 @@ int xgrammar_tokenizer_info_get_vocab_size(const XGrammarTokenizerInfo* info);
 // Free tokenizer info
 void xgrammar_tokenizer_info_free(XGrammarTokenizerInfo* info);
 
-// Create grammar compiler
+// Create grammar compiler. max_memory_bytes bounds xgrammar's compiled-grammar cache (-1 is unlimited).
 XGrammarCompiler* xgrammar_compiler_create(
     const XGrammarTokenizerInfo* tokenizer_info,
     int max_threads,
-    bool cache_enabled
+    bool cache_enabled,
+    int64_t max_memory_bytes
 );
 
 // Compile JSON schema
