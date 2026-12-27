@@ -3,7 +3,6 @@
 // Use of this source code is governed by a BSD-3-clause license that can
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
-import CoreAIShared
 import Foundation
 
 // MARK: - Chat Completion Request
@@ -947,12 +946,5 @@ public struct ReadyResponse: Codable, Sendable {
         case estimatedMemory = "estimated_memory"
         case deviceMemory = "device_memory"
         case batching
-    }
-}
-
-extension ChatCompletionRequest {
-    /// Decodes a request body, keeping each `json_schema`'s text as the client wrote it.
-    package init(json: Data) throws {
-        self = try JSONSourceText.decoder(for: json).decode(Self.self, from: json)
     }
 }

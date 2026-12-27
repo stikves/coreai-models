@@ -3,7 +3,6 @@
 // Use of this source code is governed by a BSD-3-clause license that can
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
-import CoreAIShared
 import Foundation
 import Tokenizers
 
@@ -286,36 +285,28 @@ public struct ToolCallParser: Sendable {
         if trimmed.hasPrefix("["),
             let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
         {
-            return array.enumerated().compactMap { index, obj in
-                makeJSONToolCallEvent(
-                    from: obj,
-                    rawArguments: JSONSourceText.text(
-                        at: [JSONSourceText.Key.element(index), JSONSourceText.Key.member("arguments")], in: trimmed))
-            }
+            // Each element's own text isn't separated out, so a Mistral array's arguments are re-encoded.
+            return array.compactMap { Self.makeJSONToolCallEvent(from: $0, callText: nil) }
         }
 
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let rawArguments = JSONSourceText.text(at: [JSONSourceText.Key.member("arguments")], in: trimmed)
-            return makeJSONToolCallEvent(from: obj, rawArguments: rawArguments).map { [$0] } ?? []
+            return Self.makeJSONToolCallEvent(from: obj, callText: trimmed).map { [$0] } ?? []
         }
 
         return []
     }
 
-    /// `rawArguments` is the model's text for the call's `arguments` value. When it is a JSON object it is passed on
-    /// as written, so key order, `/` and number spelling are the model's. The object is re-encoded only when the
-    /// text cannot give it back (no raw text, or `arguments` appears more than once in the call). A string
-    /// `arguments` passes through decoded, as before.
-    private static func makeJSONToolCallEvent(from obj: [String: Any], rawArguments: String?) -> Event? {
+    /// `callText` is the model's text for the call object `obj`. An object `arguments` is passed on as the model
+    /// wrote it (`rawArguments(in:matching:)`), so key order, `/` and number spelling are the model's; when that
+    /// text can't be recovered it is re-encoded. A string `arguments` passes through decoded, as before.
+    private static func makeJSONToolCallEvent(from obj: [String: Any], callText: String?) -> Event? {
         guard let name = obj["name"] as? String else { return nil }
 
         let argsJSON: String
         if let argsDict = obj["arguments"] as? [String: Any] {
-            if let raw = rawArguments, raw.hasPrefix("{"), JSONSourceText.isJSON(raw) {
+            if let raw = callText.flatMap({ rawArguments(in: $0, matching: argsDict) }) {
                 argsJSON = raw
             } else {
-                // No key order to recover here: `[String: Any]` has none.
-                // Only reached when `arguments` appears more than once.
                 argsJSON =
                     (try? JSONSerialization.data(withJSONObject: argsDict, options: [.withoutEscapingSlashes]))
                     .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
@@ -328,6 +319,29 @@ public struct ToolCallParser: Sendable {
 
         let callId = "call_\(UUID().uuidString.prefix(8).lowercased())"
         return .toolCall(id: callId, name: name, argsJSON: argsJSON)
+    }
+
+    /// The model's own text for the `arguments` object of the call `callText`, or nil.
+    ///
+    /// The JSON dialects write `{"name": ..., "arguments": {...}}` with `arguments` last, so its value is the text
+    /// from after `"arguments":` to just before the call's closing `}`. That text is kept only when it parses to
+    /// the same object as `decoded`. Anything else (a key after `arguments`, a key spelled with escapes, a repeated
+    /// key) returns nil, and the caller re-encodes.
+    static func rawArguments(in callText: String, matching decoded: [String: Any]) -> String? {
+        guard callText.hasSuffix("}") else { return nil }
+        var searchStart = callText.startIndex
+        while let key = callText.range(of: "\"arguments\"", range: searchStart..<callText.endIndex) {
+            searchStart = key.upperBound
+            let afterKey = callText[key.upperBound...].drop(while: \.isWhitespace)
+            guard afterKey.first == ":" else { continue }
+            let value = afterKey.dropFirst().dropLast().trimmingCharacters(in: .whitespacesAndNewlines)
+            guard value.hasPrefix("{"),
+                let parsed = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any],
+                NSDictionary(dictionary: parsed).isEqual(to: decoded)
+            else { return nil }
+            return value
+        }
+        return nil
     }
 
     // MARK: - ATEM Format
@@ -345,29 +359,38 @@ public struct ToolCallParser: Sendable {
             guard match.numberOfRanges >= 3 else { return nil }
             let name = nsString.substring(with: match.range(at: 1))
             let body = nsString.substring(with: match.range(at: 2))
-            // ATEM has no JSON of its own to pass on, so the arguments are encoded here, in the order written.
-            let argsJSON = JSONSourceText.object(parseATEMParameters(from: body))
+            let args = parseATEMParameters(from: body)
+            let argsJSON: String
+            if args.isEmpty {
+                argsJSON = "{}"
+            } else if let data = try? JSONSerialization.data(withJSONObject: args),
+                let str = String(data: data, encoding: .utf8)
+            {
+                argsJSON = str
+            } else {
+                argsJSON = "{}"
+            }
             let callId = "call_\(UUID().uuidString.prefix(8).lowercased())"
             return .toolCall(id: callId, name: name, argsJSON: argsJSON)
         }
     }
 
-    private func parseATEMParameters(from body: String) -> [(key: String, json: String)] {
+    private func parseATEMParameters(from body: String) -> [String: Any] {
         let paramPattern = "<atem:parameter\\s+name=\"([^\"]+)\">(.*?)</atem:parameter>"
         guard let paramRegex = try? NSRegularExpression(pattern: paramPattern, options: .dotMatchesLineSeparators)
-        else { return [] }
+        else { return [:] }
 
         let nsBody = body as NSString
         let matches = paramRegex.matches(in: body, range: NSRange(location: 0, length: nsBody.length))
 
-        var members: [(key: String, json: String)] = []
+        var result: [String: Any] = [:]
         for match in matches {
             guard match.numberOfRanges >= 3 else { continue }
             let key = nsBody.substring(with: match.range(at: 1))
             let rawValue = nsBody.substring(with: match.range(at: 2))
-            JSONSourceText.setMember(&members, key, JSONSourceText.scalar(coerceATEMValue(rawValue)))
+            result[key] = coerceATEMValue(rawValue)
         }
-        return members
+        return result
     }
 
     /// Whether `text` is a JSON number literal: an optional minus, an integer part without leading
@@ -427,38 +450,48 @@ public struct ToolCallParser: Sendable {
             guard match.numberOfRanges >= 3 else { return nil }
             let name = nsString.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
             let body = nsString.substring(with: match.range(at: 2))
-            let argsJSON = JSONSourceText.object(parseXMLFunctionParameters(from: body))
+            let argsJSON = jsonString(from: parseXMLFunctionParameters(from: body))
             let callId = "call_\(UUID().uuidString.prefix(8).lowercased())"
             return .toolCall(id: callId, name: name, argsJSON: argsJSON)
         }
     }
 
-    /// The parameters in the order the model wrote them, each value as JSON text.
-    private func parseXMLFunctionParameters(from body: String) -> [(key: String, json: String)] {
+    private func parseXMLFunctionParameters(from body: String) -> [String: Any] {
         let paramPattern = "<parameter=([^>]+)>(.*?)</parameter>"
         guard let paramRegex = try? NSRegularExpression(pattern: paramPattern, options: .dotMatchesLineSeparators)
-        else { return [] }
+        else { return [:] }
 
         let nsBody = body as NSString
         let matches = paramRegex.matches(in: body, range: NSRange(location: 0, length: nsBody.length))
 
-        var members: [(key: String, json: String)] = []
+        var result: [String: Any] = [:]
         for match in matches where match.numberOfRanges >= 3 {
             let key = nsBody.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
             let value = nsBody.substring(with: match.range(at: 2))
-            JSONSourceText.setMember(&members, key, coerceXMLFunctionValue(value))
+            result[key] = coerceXMLFunctionValue(value)
         }
-        return members
+        return result
     }
 
-    /// JSON text for a parameter value. A `[`/`{` body that is JSON is kept as the model wrote it; anything else
-    /// is a scalar coerced to its JSON-schema type.
-    private func coerceXMLFunctionValue(_ raw: String) -> String {
+    /// Scalar coercion (bool/Int/Double/String) plus JSON array/object bodies for list/dict args.
+    private func coerceXMLFunctionValue(_ raw: String) -> Any {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("[") || trimmed.hasPrefix("{"), JSONSourceText.isJSON(trimmed) {
-            return trimmed
+        if trimmed.hasPrefix("[") || trimmed.hasPrefix("{"),
+            let data = trimmed.data(using: .utf8),
+            let json = try? JSONSerialization.jsonObject(with: data)
+        {
+            return json
         }
-        return JSONSourceText.scalar(coerceATEMValue(trimmed))
+        return coerceATEMValue(trimmed)
+    }
+
+    /// Deterministic JSON object string (sorted keys) from coerced args.
+    private func jsonString(from dict: [String: Any]) -> String {
+        guard !dict.isEmpty,
+            let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
+            let str = String(data: data, encoding: .utf8)
+        else { return "{}" }
+        return str
     }
 }
 

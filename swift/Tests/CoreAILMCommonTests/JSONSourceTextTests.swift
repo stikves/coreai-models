@@ -3,7 +3,6 @@
 // Use of this source code is governed by a BSD-3-clause license that can
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
-import CoreAIShared
 import Foundation
 import Testing
 
@@ -41,19 +40,6 @@ struct JSONSourceTextTests {
         let json = #"{"s": "a } ] \" , {", "t": {"u": "\\"}, "v": 3}"#
         #expect(text(json, [Key("t")]) == #"{"u": "\\"}"#)
         #expect(text(json, [Key("v")]) == "3")
-    }
-
-    @Test("An array element is found by its index in the coding path, as a tool in tools is")
-    func arrayElementByIndex() {
-        let json = #"{"tools": [{"a": 1}, {"b": [2, 3]}, "x"], "n": 0}"#
-        #expect(text(json, [Key("tools"), Key(index: 0)]) == #"{"a": 1}"#)
-        #expect(text(json, [Key("tools"), Key(index: 1), Key("b"), Key(index: 1)]) == "3")
-        #expect(text(json, [Key("tools"), Key(index: 2)]) == #""x""#)
-        #expect(text(json, [Key("tools"), Key(index: 3)]) == nil)
-        // An array is not an object, so a name doesn't select from it.
-        #expect(text(json, [Key("tools"), Key("0")]) == nil)
-        #expect(text(#"[{"a": 1}, {"a": 2}]"#, [Key(index: 1), Key("a")]) == "2")
-        #expect(text("[]", [Key(index: 0)]) == nil)
     }
 
     @Test("An escaped key matches by its unescaped name")

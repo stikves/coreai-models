@@ -193,7 +193,7 @@ let package = Package(
         // Shared types for LLM CLI tools (used by both llm-runner and llm-server)
         .target(
             name: "CoreAILMCommon",
-            dependencies: ["CoreAIShared"],
+            dependencies: [],
             path: "swift/Sources/CoreAILMCommon",
             swiftSettings: [
                 .enableUpcomingFeature("MemberImportVisibility")
@@ -439,7 +439,7 @@ let package = Package(
         ),
         .testTarget(
             name: "CoreAILMCommonTests",
-            dependencies: ["CoreAILMCommon", "CoreAIShared"],
+            dependencies: ["CoreAILMCommon"],
             path: "swift/Tests/CoreAILMCommonTests"
         ),
         .testTarget(

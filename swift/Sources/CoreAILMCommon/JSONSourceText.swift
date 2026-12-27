@@ -14,24 +14,24 @@ import Foundation
 ///
 /// A decoder carries the source in its `userInfo` under ``userInfoKey``. A type that needs a value's
 /// text reads it with ``text(at:in:)`` and its own `codingPath`. Outside this module, a request is
-/// decoded this way through `ChatCompletionRequest.init(json:)` (CoreAILMCommon).
-package enum JSONSourceText {
+/// decoded this way through ``ChatCompletionRequest/init(json:)``.
+enum JSONSourceText {
     /// Where a `JSONDecoder` keeps the document it is decoding, as `Data`.
-    package static let userInfoKey = CodingUserInfoKey(rawValue: "CoreAILMCommon.JSONSourceText")!
+    static let userInfoKey = CodingUserInfoKey(rawValue: "CoreAILMCommon.JSONSourceText")!
 
     /// Deepest nesting followed, the same as `JSONDecoder`'s.
-    package static let maxDepth = 512
+    static let maxDepth = 512
 
     /// The text of the value at `path` in `json`, or nil when it can't be found as `JSONDecoder` would
     /// find it.
     ///
     /// `json` is a UTF-8 document that `JSONDecoder` has accepted, as it is when read from a decoder's
     /// `userInfo`; this follows the document only as far as the path needs and does not validate it.
-    /// A key in `path` matches an object member by its unescaped name; a key with an `intValue` (an
-    /// array's index in a coding path) selects an element of an array. Nil when a key on the path
-    /// appears more than once in its object, since the value and the text could then come from
-    /// different members, and when the document nests deeper than `JSONDecoder` reads.
-    package static func text(at path: [any CodingKey], in json: Data) -> String? {
+    /// A key in `path` matches an object member by its unescaped name; every coding path that reaches
+    /// here is made of object keys. Nil when a key on the path appears more than once in its object,
+    /// since the value and the text could then come from different members, and when the document
+    /// nests deeper than `JSONDecoder` reads.
+    static func text(at path: [any CodingKey], in json: Data) -> String? {
         var bytes = [UInt8](json)
         if bytes.starts(with: [0xEF, 0xBB, 0xBF]) { bytes.removeFirst(3) }
         var scanner = Scanner(bytes: bytes)
@@ -40,36 +40,15 @@ package enum JSONSourceText {
         return String(decoding: bytes[range], as: UTF8.self)
     }
 
-    /// A coding-path key for `text(at:in:)`: an object member by name, or an array element by position.
-    package struct Key: CodingKey {
-        package let stringValue: String
-        package let intValue: Int?
-        package init(stringValue: String) {
-            self.stringValue = stringValue
-            intValue = nil
-        }
-        package init(intValue: Int) {
-            stringValue = "Index \(intValue)"
-            self.intValue = intValue
-        }
-        package static func member(_ name: String) -> Key { Key(stringValue: name) }
-        package static func element(_ index: Int) -> Key { Key(intValue: index) }
-    }
-
-    /// `text(at:in:)` for a document held as a `String`.
-    package static func text(at path: [any CodingKey], in json: String) -> String? {
-        text(at: path, in: Data(json.utf8))
-    }
-
     /// A JSON decoder whose decoding has `json` to hand as its source text.
-    package static func decoder(for json: Data) -> JSONDecoder {
+    static func decoder(for json: Data) -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.userInfo[userInfoKey] = json
         return decoder
     }
 
     /// The bytes JSON counts as whitespace.
-    package static let whitespace: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D]
+    static let whitespace: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D]
 
     private struct Scanner {
         let bytes: [UInt8]
@@ -94,33 +73,6 @@ package enum JSONSourceText {
             }
             guard depth < JSONSourceText.maxDepth, index < bytes.count else { return nil }
             if at("{") { return findMember(key.stringValue, rest: path.dropFirst(), depth: depth + 1) }
-            if at("["), let position = key.intValue {
-                return findElement(position, rest: path.dropFirst(), depth: depth + 1)
-            }
-            return nil
-        }
-
-        /// The range of the value at `rest` below element `position` of the array starting at `index`.
-        private mutating func findElement(
-            _ position: Int, rest: ArraySlice<any CodingKey>, depth: Int
-        ) -> Range<Int>? {
-            index += 1
-            skipWhitespace()
-            var current = 0
-            while index < bytes.count, !at("]") {
-                if current == position {
-                    return find(rest, depth: depth)
-                }
-                guard skipValue(depth: depth) else { return nil }
-                skipWhitespace()
-                current += 1
-                if at(",") {
-                    index += 1
-                    skipWhitespace()
-                } else if !at("]") {
-                    return nil
-                }
-            }
             return nil
         }
 
@@ -233,85 +185,9 @@ package enum JSONSourceText {
     }
 }
 
-// MARK: - Writing
-
-extension JSONSourceText {
-    /// True when `text` parses as JSON.
-    package static func isJSON(_ text: String) -> Bool {
-        (try? JSONSerialization.jsonObject(with: Data(text.utf8))) != nil
-    }
-
-    /// A JSON string literal for `text`, with `/` left unescaped.
-    package static func string(_ text: String) -> String {
-        // JSONSerialization writes a one-element array; the brackets are the array's, not the string's.
-        guard
-            let data = try? JSONSerialization.data(withJSONObject: [text], options: [.withoutEscapingSlashes]),
-            let encoded = String(data: data, encoding: .utf8), encoded.count >= 2
-        else { return "\"\"" }
-        return String(encoded.dropFirst().dropLast())
-    }
-
-    /// JSON text for a scalar the parsers coerced: a string, a number or a boolean.
-    package static func scalar(_ value: Any) -> String {
-        if let text = value as? String { return string(text) }
-        guard
-            let data = try? JSONSerialization.data(
-                withJSONObject: value, options: [.fragmentsAllowed, .withoutEscapingSlashes]),
-            let text = String(data: data, encoding: .utf8)
-        else { return "null" }
-        return text
-    }
-
-    /// A JSON object from `members`, in that order, each value already JSON text.
-    /// Compact, as `JSONSerialization` writes.
-    package static func object(_ members: [(key: String, json: String)]) -> String {
-        "{" + members.map { string($0.key) + ":" + $0.json }.joined(separator: ",") + "}"
-    }
-
-    /// Sets `key` to `json`: replaces the value of an existing key in place, else appends it.
-    package static func setMember(_ members: inout [(key: String, json: String)], _ key: String, _ json: String) {
-        if let index = members.firstIndex(where: { $0.key == key }) {
-            members[index].json = json
-        } else {
-            members.append((key: key, json: json))
-        }
-    }
-
-    /// Re-spaces a JSON document as Python's `json.dumps` does (`", "` and `": "`), keeping key order and
-    /// the bytes of every string. `{"path":"a.py"}` becomes `{"path": "a.py"}`.
-    ///
-    /// Walks Unicode scalars, not `Character`s: a `"` followed by a combining mark is one `Character` that is
-    /// not equal to `"`, which would lose track of where strings start and end.
-    package static func pythonStyle(_ json: String) -> String {
-        var out = String.UnicodeScalarView()
-        var inString = false
-        var escaped = false
-        for scalar in json.unicodeScalars {
-            if inString {
-                out.append(scalar)
-                if escaped {
-                    escaped = false
-                } else if scalar == "\\" {
-                    escaped = true
-                } else if scalar == "\"" {
-                    inString = false
-                }
-                continue
-            }
-            switch scalar {
-            case "\"":
-                inString = true
-                out.append(scalar)
-            case ",":
-                out.append(contentsOf: ", ".unicodeScalars)
-            case ":":
-                out.append(contentsOf: ": ".unicodeScalars)
-            case " ", "\t", "\n", "\r":
-                break
-            default:
-                out.append(scalar)
-            }
-        }
-        return String(out)
+extension ChatCompletionRequest {
+    /// Decodes a request body, keeping each `json_schema`'s text as the client wrote it.
+    package init(json: Data) throws {
+        self = try JSONSourceText.decoder(for: json).decode(Self.self, from: json)
     }
 }

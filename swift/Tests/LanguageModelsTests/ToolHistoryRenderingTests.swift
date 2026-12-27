@@ -3,7 +3,6 @@
 // Use of this source code is governed by a BSD-3-clause license that can
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
-import CoreAIShared
 import Foundation
 import TestUtilities
 import Testing
@@ -52,25 +51,25 @@ struct ToolHistoryRenderingTests {
         ToolHistoryRendering(callMarkers: callPair, responseMarkers: responsePair, summary: "test")
     }
 
-    // MARK: - pythonStyle
+    // MARK: - pythonStyleJSON
 
-    @Test("pythonStyle re-spaces like json.dumps and keeps key order and string bytes")
-    func pythonStyleSpacing() {
-        #expect(JSONSourceText.pythonStyle(#"{"path":"a.py"}"#) == #"{"path": "a.py"}"#)
+    @Test("pythonStyleJSON re-spaces like json.dumps and keeps key order and string bytes")
+    func pythonStyleJSONSpacing() {
+        #expect(ToolHistoryRendering.pythonStyleJSON(#"{"path":"a.py"}"#) == #"{"path": "a.py"}"#)
         #expect(
-            JSONSourceText.pythonStyle(#"{"a":{"b":[1,2]},"c":"x, y: z"}"#)
+            ToolHistoryRendering.pythonStyleJSON(#"{"a":{"b":[1,2]},"c":"x, y: z"}"#)
                 == #"{"a": {"b": [1, 2]}, "c": "x, y: z"}"#)
-        #expect(JSONSourceText.pythonStyle(#"{"q":"say \"hi\", ok"}"#) == #"{"q": "say \"hi\", ok"}"#)
-        #expect(JSONSourceText.pythonStyle(#"{ "a" : 1 }"#) == #"{"a": 1}"#)
-        #expect(JSONSourceText.pythonStyle("{}") == "{}")
+        #expect(ToolHistoryRendering.pythonStyleJSON(#"{"q":"say \"hi\", ok"}"#) == #"{"q": "say \"hi\", ok"}"#)
+        #expect(ToolHistoryRendering.pythonStyleJSON(#"{ "a" : 1 }"#) == #"{"a": 1}"#)
+        #expect(ToolHistoryRendering.pythonStyleJSON("{}") == "{}")
     }
 
     // A `"` followed by a combining mark, ZWJ or emoji modifier is one `Character` but two scalars.
-    @Test("pythonStyle keeps strings that start with a combining mark, ZWJ or skin-tone modifier intact")
-    func pythonStyleCombiningMarks() {
+    @Test("pythonStyleJSON keeps strings that start with a combining mark, ZWJ or skin-tone modifier intact")
+    func pythonStyleJSONCombiningMarks() {
         for mark in ["\u{0301}", "\u{200D}", "\u{1F3FD}", "\u{FE0F}"] {
             let json = "{\"q\":\"\(mark)x, y\",\"n\":1}"
-            #expect(JSONSourceText.pythonStyle(json) == "{\"q\": \"\(mark)x, y\", \"n\": 1}")
+            #expect(ToolHistoryRendering.pythonStyleJSON(json) == "{\"q\": \"\(mark)x, y\", \"n\": 1}")
         }
     }
 
