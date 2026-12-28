@@ -76,7 +76,7 @@ public struct ImagePreprocessor: Sendable {
     /// - Throws: ``ImagePreprocessorError/loadFailed(_:)`` if the image cannot be loaded, or
     ///   ``ImagePreprocessorError/renderFailed`` if rendering fails
     public static func loadCGImage(contentsOf url: URL) throws -> CGImage {
-        guard let ciImage = CIImage(contentsOf: url) else {
+        guard let ciImage = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) else {
             throw ImagePreprocessorError.loadFailed(url)
         }
         guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else {
@@ -91,7 +91,7 @@ public struct ImagePreprocessor: Sendable {
     /// - Returns: Tuple of (Float32 RGBA pixel data, width, height)
     /// - Throws: ``ImagePreprocessorError/loadFailed(_:)`` if the image cannot be loaded
     public func preprocess(imageURL: URL) throws -> (Data, Int, Int) {
-        guard let ciImage = CIImage(contentsOf: imageURL) else {
+        guard let ciImage = CIImage(contentsOf: imageURL, options: [.applyOrientationProperty: true]) else {
             throw ImagePreprocessorError.loadFailed(imageURL)
         }
         return try preprocess(image: ciImage)

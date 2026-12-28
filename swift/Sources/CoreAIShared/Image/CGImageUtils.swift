@@ -22,23 +22,73 @@ public enum CGImageUtils {
     /// Throws `ImagePreprocessorError.loadFailed` when the file cannot be opened or decoded.
     public static func load(from url: URL) throws -> CGImage {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-            let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+            let image = decodeUpright(source)
         else {
             throw ImagePreprocessorError.loadFailed(url)
         }
         return image
     }
 
-    /// Decode the first image in `data` (any format ImageIO reads) into a `CGImage`.
+    /// Decode the first image in `data` (any format ImageIO reads) into a `CGImage`, rotated and
+    /// mirrored to its EXIF orientation so it is upright.
     ///
     /// Throws `ImagePreprocessorError.decodeFailed` when the data cannot be decoded.
     public static func load(data: Data) throws -> CGImage {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-            let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+            let image = decodeUpright(source)
         else {
             throw ImagePreprocessorError.decodeFailed
         }
         return image
+    }
+
+    /// Decode the first image of `source`, then apply its EXIF orientation. Orientation 1 or
+    /// missing returns the decoded pixels untouched.
+    static func decodeUpright(_ source: CGImageSource) -> CGImage? {
+        guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        guard (2...8).contains(orientation) else { return image }
+        return applyOrientation(orientation, to: image)
+    }
+
+    /// Return `image` rotated and mirrored so that it displays upright under EXIF `orientation`
+    /// (2...8). Pixels are rendered as sRGB RGBA8. Returns nil if the context cannot be made.
+    ///
+    /// For an output pixel `(x, y)`, the source pixel is `(sx, sy)` with `w`, `h` the source size:
+    /// 2 `(w-1-x, y)`, 3 `(w-1-x, h-1-y)`, 4 `(x, h-1-y)`, 5 `(y, x)`, 6 `(y, h-1-x)`,
+    /// 7 `(w-1-y, h-1-x)`, 8 `(w-1-y, x)`. Orientations 5 to 8 swap width and height.
+    static func applyOrientation(_ orientation: Int, to image: CGImage) -> CGImage? {
+        let w = image.width
+        let h = image.height
+        let transposes = (5...8).contains(orientation)
+        let outWidth = transposes ? h : w
+        let outHeight = transposes ? w : h
+
+        // CGContext space has its origin at the bottom left. Each transform maps a point (X, Y) of
+        // the source drawn at (0, 0, w, h) to the destination, with Y = h - row for the source.
+        let transform: CGAffineTransform
+        switch orientation {
+        case 2: transform = CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: CGFloat(w), ty: 0)
+        case 3: transform = CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: CGFloat(w), ty: CGFloat(h))
+        case 4: transform = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: CGFloat(h))
+        case 5: transform = CGAffineTransform(a: 0, b: -1, c: -1, d: 0, tx: CGFloat(h), ty: CGFloat(w))
+        case 6: transform = CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: CGFloat(w))
+        case 7: transform = CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0)
+        default: transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: CGFloat(h), ty: 0)  // 8
+        }
+
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+            let context = CGContext(
+                data: nil, width: outWidth, height: outHeight,
+                bitsPerComponent: 8, bytesPerRow: 4 * outWidth,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.interpolationQuality = .none
+        context.concatenate(transform)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return context.makeImage()
     }
 
     /// Resize a CGImage to `side × side` using CGContext with high-quality interpolation.

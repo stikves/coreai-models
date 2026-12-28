@@ -25,9 +25,8 @@ public struct EmbeddingInput: Sendable {
         EmbeddingInput(content: .text(text))
     }
 
-    /// An image, read as stored.
-    // TODO: apply EXIF orientation and take a region of interest, as Vision's request handlers do;
-    // a sideways photo embeds sideways today.
+    /// An image, as given. Loaders apply the EXIF orientation first.
+    // TODO: take a region of interest, as Vision's request handlers do.
     public static func image(_ image: CGImage) -> EmbeddingInput {
         EmbeddingInput(content: .image(image))
     }
