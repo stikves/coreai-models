@@ -148,6 +148,15 @@ struct LLMServer: AsyncParsableCommand {
     var padSlowReplies: Bool = false
 
     @Option(
+        name: .customLong("sse-keepalive"),
+        help: ArgumentHelp(
+            "Write an SSE keep-alive comment to a streamed chat reply after this many seconds without a write, "
+                + "including the wait for the first token, so a client that hung up cancels the request. "
+                + "0 turns it off.",
+            valueName: "seconds"))
+    var sseKeepAlive: Double = 15
+
+    @Option(
         name: .customLong("batch-prefill-chunk"),
         help: ArgumentHelp(
             "With --concurrent-requests above 1, the most prompt tokens of a new request to prefill between "
@@ -193,6 +202,9 @@ struct LLMServer: AsyncParsableCommand {
         // The upper bound keeps the Duration conversion from overflowing.
         if let requestTimeout, !(requestTimeout > 0 && requestTimeout <= 1_000_000) {
             throw ValidationError("--request-timeout must be in (0, 1000000] seconds (got \(requestTimeout))")
+        }
+        guard sseKeepAlive >= 0 && sseKeepAlive <= 1_000_000 else {
+            throw ValidationError("--sse-keepalive must be in [0, 1000000] seconds (got \(sseKeepAlive))")
         }
         guard batchPrefillChunk >= 1 else {
             throw ValidationError("--batch-prefill-chunk must be >= 1 (got \(batchPrefillChunk))")
@@ -303,7 +315,8 @@ struct LLMServer: AsyncParsableCommand {
             additionalEosTokenIds: additionalEosTokenIds,
             maxQueueDepth: maxQueueDepth,
             requestTimeout: requestTimeout.map { .seconds($0) },
-            padsSlowReplies: padSlowReplies
+            padsSlowReplies: padSlowReplies,
+            sseKeepAlive: sseKeepAlive > 0 ? .seconds(sseKeepAlive) : nil
         )
 
         // The scheduler holds up to --concurrent-requests plus --max-queue-depth requests, then rejects.
@@ -376,6 +389,7 @@ struct LLMServer: AsyncParsableCommand {
             print("  Max queue depth: \(maxQueueDepth)")
             if let requestTimeout { print("  Request timeout: \(requestTimeout) s") }
             if padSlowReplies { print("  Slow non-streamed replies: padded") }
+            if sseKeepAlive > 0 { print("  SSE keep-alive: every \(sseKeepAlive) s of silence") }
             let topKStr = topK.map { "\($0)" } ?? "nil"
             let topPStr = topP.map { "\($0)" } ?? "nil"
             print("  Sampling: temperature=\(temperature), topK=\(topKStr), topP=\(topPStr)")

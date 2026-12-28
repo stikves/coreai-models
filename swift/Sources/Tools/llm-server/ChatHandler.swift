@@ -34,7 +34,8 @@ func startServer(state: ServerState, port: Int) async throws {
                     id: state.config.modelName,
                     created: Int(Date().timeIntervalSince1970),
                     ownedBy: "coreai",
-                    capabilities: ModelsResponse.ModelInfo.capabilities(vision: state.modalities.vision)
+                    capabilities: ModelsResponse.ModelInfo.capabilities(vision: state.modalities.vision),
+                    contextLength: state.config.maxContextLength
                 )
             ]
         )
@@ -700,12 +701,84 @@ private func startDecode(
     return StartedDecode(tokens: tokens, start: start)
 }
 
+/// Wraps the iterator of the decode's token sequence so one `next()` can be awaited from a child task. Only
+/// one call is outstanding at a time, so the engine advances only when the consumer asks for a token.
+private final class TokenCursor: @unchecked Sendable {
+    private var iterator: any AsyncIteratorProtocol<GenerationResult, Error>
+
+    init(_ tokens: any AsyncSequence<GenerationResult, Error>) {
+        iterator = tokens.makeAsyncIterator()
+    }
+
+    func next() async throws -> GenerationResult? {
+        try await iterator.next()
+    }
+}
+
+/// Feeds each token of `started` to `body` until it returns false. `keepAlive` runs once per `interval`
+/// without a write: the quiet timer restarts after every token's write and after every keep-alive, so a
+/// comment comes at most one interval after the last write. The wait for a token runs in a child task so
+/// the timer can race it; `keepAlive` and `body` run on this task. Leaving the function drops the cursor,
+/// which ends generation as a break in the loop does. A throw from `keepAlive` (the client hung up) ends
+/// the stream, including while the first token is still being computed.
+private func forEachToken(
+    of started: StartedDecode, interval: Duration, keepAlive: () async throws -> Void,
+    body: (GenerationResult) async throws -> Bool
+) async throws {
+    let cursor = TokenCursor(started.tokens)
+
+    enum Wake {
+        case token(GenerationResult?)
+        case tick
+    }
+    try await withThrowingTaskGroup(of: Wake.self) { group in
+        // Every exit cancels the timer and a pending token wait; otherwise the group waits out the timer.
+        defer { group.cancelAll() }
+        group.addTask { .token(try await cursor.next()) }
+        // At most one timer child is alive. Tokens only move `lastActivity`; the timer re-arms for the idle
+        // time left, so a comment comes at most one interval after the last write.
+        var lastActivity = SuspendingClock().now
+        var timerDelay = interval
+        var timerPending = false
+        while true {
+            if !timerPending {
+                let delay = timerDelay
+                group.addTask {
+                    try? await Task.sleep(for: delay)
+                    return .tick
+                }
+                timerPending = true
+            }
+            guard let wake = try await group.next() else { return }
+            switch wake {
+            case .tick:
+                timerPending = false
+                let idle = SuspendingClock().now - lastActivity
+                if idle >= interval {
+                    try await keepAlive()
+                    lastActivity = SuspendingClock().now
+                    timerDelay = interval
+                } else {
+                    timerDelay = interval - idle
+                }
+            case .token(nil):
+                return
+            case .token(let result?):
+                guard try await body(result) else { return }
+                lastActivity = SuspendingClock().now
+                group.addTask { .token(try await cursor.next()) }
+            }
+        }
+    }
+}
+
 /// Iterates `started.tokens`, splits reasoning and tool calls out of the text unless the request is
 /// raw, and passes each `Delta` to `emit`. Records the request in `state.stats` and returns its
 /// timing, token counts and finish reason. Emits no role chunk, finish chunk or `[DONE]` frame.
 func runStreamingLoop(
     started: StartedDecode, prepared: PreparedStream, chatRequest: ChatCompletionRequest,
     state: ServerState, deadline: SuspendingClock.Instant? = nil,
+    keepAliveInterval: Duration? = nil, keepAlive: () async throws -> Void = {},
     emit: (ChatCompletionChunk.Delta) async throws -> Void
 ) async throws -> StreamingOutcome {
     let genStart = started.start
@@ -764,7 +837,7 @@ func runStreamingLoop(
         }
     }
 
-    for try await result in tokenStream {
+    func consume(_ result: GenerationResult) async throws -> Bool {
         if tokenCount == 0 {
             let ttft = SuspendingClock().now - genStart
             promptSeconds = Double(ttft.components.seconds) + Double(ttft.components.attoseconds) / 1e18
@@ -790,7 +863,16 @@ func runStreamingLoop(
         // sequence does).
         if let deadline, SuspendingClock().now >= deadline {
             timedOut = true
-            break
+            return false
+        }
+        return true
+    }
+
+    if let keepAliveInterval {
+        try await forEachToken(of: started, interval: keepAliveInterval, keepAlive: keepAlive, body: consume)
+    } else {
+        for try await result in tokenStream {
+            guard try await consume(result) else { break }
         }
     }
 
@@ -902,8 +984,15 @@ private func handleStreamingRequest(
 
             try await writeDelta(.init(role: "assistant", content: nil))
 
+            // A client that hangs up is only noticed by a write failing. An SSE comment is ignored by
+            // every client, and its failure ends the stream and cancels the decode, including while the
+            // first token is still being computed.
+            func keepAlive() async throws {
+                try await writer.write(ByteBuffer(string: ": keep-alive\n\n"))
+            }
             let outcome = try await runStreamingLoop(
                 started: started, prepared: prepared, chatRequest: chatRequest, state: state, deadline: deadline,
+                keepAliveInterval: state.config.sseKeepAlive, keepAlive: keepAlive,
                 emit: { try await writeDelta($0) })
 
             try await writeDelta(.init(role: nil, content: nil), finishReason: outcome.finishReason)

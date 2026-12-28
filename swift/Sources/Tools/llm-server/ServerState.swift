@@ -32,6 +32,10 @@ struct ServerConfig: Sendable {
     var requestTimeout: Duration? = nil
     /// Whether a slow non-streamed reply pads with spaces so a hang-up cancels it (`--pad-slow-replies`).
     var padsSlowReplies = false
+    /// Quiet time after which a streamed reply writes an SSE comment, so a client that hung up is noticed
+    /// before the next token and cancels the request. Covers the wait for the first token too. Nil writes
+    /// none (`--sse-keepalive 0`).
+    var sseKeepAlive: Duration? = nil
 }
 
 // MARK: - Server Stats

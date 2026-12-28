@@ -541,13 +541,19 @@ public struct ModelsResponse: Encodable, Sendable {
         /// What the model can do, in Ollama's vocabulary: `completion`, plus `vision` when it accepts
         /// image input.
         public let capabilities: [String]
+        /// The model's context length in tokens, the most a prompt and its reply may fill together.
+        public let contextLength: Int?
 
-        public init(id: String, created: Int, ownedBy: String, capabilities: [String] = ["completion"]) {
+        public init(
+            id: String, created: Int, ownedBy: String, capabilities: [String] = ["completion"],
+            contextLength: Int? = nil
+        ) {
             self.id = id
             self.object = "model"
             self.created = created
             self.ownedBy = ownedBy
             self.capabilities = capabilities
+            self.contextLength = contextLength
         }
 
         /// `["completion"]`, plus `"vision"` for a model that accepts image input.
@@ -558,6 +564,7 @@ public struct ModelsResponse: Encodable, Sendable {
         enum CodingKeys: String, CodingKey {
             case id, object, created, capabilities
             case ownedBy = "owned_by"
+            case contextLength = "context_length"
         }
     }
 }

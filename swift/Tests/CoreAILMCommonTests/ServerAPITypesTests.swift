@@ -146,6 +146,17 @@ struct ServerAPITypesTests {
         #expect(models[0]["id"] as? String == "qwen3_4b")
     }
 
+    @Test("ModelInfo carries context_length, and leaves it out when unknown")
+    func modelContextLength() throws {
+        let known = ModelsResponse.ModelInfo(id: "m", created: 0, ownedBy: "coreai", contextLength: 4096)
+        let knownObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(known)) as! [String: Any]
+        #expect(knownObj["context_length"] as? Int == 4096)
+        #expect(knownObj["owned_by"] as? String == "coreai")
+        let unknown = ModelsResponse.ModelInfo(id: "m", created: 0, ownedBy: "coreai")
+        let unknownObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(unknown)) as! [String: Any]
+        #expect(unknownObj["context_length"] == nil)
+    }
+
     @Test("ModelInfo lists vision only for a model that accepts image input", arguments: [false, true])
     func modelCapabilities(vision: Bool) throws {
         let info = ModelsResponse.ModelInfo(
