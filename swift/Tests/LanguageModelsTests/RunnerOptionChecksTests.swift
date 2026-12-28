@@ -38,20 +38,4 @@ struct RunnerOptionChecksTests {
         #expect(SpeculativeDecodingOptions.imageProblem(hasImage: true, hasRawTokens: false) == nil)
         #expect(SpeculativeDecodingOptions.imageProblem(hasImage: false, hasRawTokens: true) == nil)
     }
-
-    @Test("A prompt shorter than the context is accepted")
-    func shortPrompt() {
-        #expect(SpeculativeDecodingOptions.promptLengthProblem(promptTokens: 16383, contextLength: 16384) == nil)
-        #expect(SpeculativeDecodingOptions.promptLengthProblem(promptTokens: 0, contextLength: 16384) == nil)
-    }
-
-    @Test("A prompt at or over the context length is rejected with both sizes")
-    func longPrompt() throws {
-        for n in [16384, 16390] {
-            let message = try #require(
-                SpeculativeDecodingOptions.promptLengthProblem(promptTokens: n, contextLength: 16384))
-            #expect(message.contains("\(n)"))
-            #expect(message.contains("16384"))
-        }
-    }
 }

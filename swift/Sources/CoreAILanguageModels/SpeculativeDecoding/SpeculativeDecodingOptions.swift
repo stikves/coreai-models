@@ -103,11 +103,4 @@ package enum SpeculativeDecodingOptions {
     package static func imageProblem(hasImage: Bool, hasRawTokens: Bool) -> String? {
         hasImage && hasRawTokens ? "--image cannot be used with --raw-tokens" : nil
     }
-
-    /// A prompt that fills the context leaves no position to generate into.
-    package static func promptLengthProblem(promptTokens: Int, contextLength: Int) -> String? {
-        guard promptTokens >= contextLength else { return nil }
-        return "The prompt is \(promptTokens) tokens, which is not shorter than the context length "
-            + "(\(contextLength)); shorten the prompt or export the model with a longer context"
-    }
 }
