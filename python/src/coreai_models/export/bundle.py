@@ -24,6 +24,7 @@ from coreai_models._constants import (
     METADATA_VERSION_NGRAM_HASH,
     NGRAM_HASH_METADATA_KEY,
 )
+from coreai_models._hf import generation_eos_token_ids
 from coreai_models.export.chat_template import make_chat_template_swift_safe
 from coreai_models.hub import (
     SNAPSHOT_PATTERNS,
@@ -227,6 +228,10 @@ def _write_metadata(
         "embedded_tokenizer": True,
         "function_map": {"main": ["main"]},
     }
+    # Stop set from the Hugging Face generation config. Omitted when none is named, so the runtime
+    # keeps its special-token heuristic. A model's own `eos_token_ids` (applied below) wins.
+    if (eos_ids := generation_eos_token_ids(hf_model_id)) is not None:
+        language["eos_token_ids"] = eos_ids
     if is_batched:
         language["max_batch_size"] = max_batch_size
     if extra_language:

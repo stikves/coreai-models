@@ -4,6 +4,7 @@
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
 import glob
+import json
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,57 @@ def load_named_tensors_from_weight_files(
                     raise NotImplementedError(message)
                 state_dict[key] = safe_open.get_tensor(key)
     return state_dict
+
+
+def _eos_ids_from_json(path: Path, text_config: bool = False) -> list[int] | None:
+    """``eos_token_id`` (int or list) from a JSON file, or None when absent or unreadable."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if text_config:
+        data = data.get("text_config") or {}
+    return _normalize_eos(data.get("eos_token_id"))
+
+
+def _normalize_eos(value: Any) -> list[int] | None:
+    if value is None:
+        return None
+    items = value if isinstance(value, (list, tuple)) else [value]
+    ids = sorted({int(t) for t in items if t is not None})
+    return ids or None
+
+
+def generation_eos_token_ids(
+    huggingface_model_id: str, backend: BackendName = "huggingface"
+) -> list[int] | None:
+    """Stop-token ids Hugging Face ``generate`` uses for a model, or None when none are named.
+
+    Order: ``generation_config.json`` ``eos_token_id``, then ``config.json`` ``eos_token_id``, then
+    ``config.json`` ``text_config.eos_token_id``. A local directory is read directly; a hub id
+    goes through the backend's snapshot (only the two JSON files), so it is served from the cache
+    when present. A download failure (for example offline) returns None.
+    """
+    local = Path(huggingface_model_id)
+    if local.is_dir():
+        model_dir = local
+    else:
+        try:
+            model_dir = Path(
+                get_backend(backend).snapshot(
+                    resolve_download_id(huggingface_model_id, backend),
+                    allow_patterns=["generation_config.json", "config.json"],
+                )
+            )
+        except Exception:  # offline, missing repo, or no network: fall back to the heuristic
+            return None
+    gen = _eos_ids_from_json(model_dir / "generation_config.json")
+    if gen is not None:
+        return gen
+    top = _eos_ids_from_json(model_dir / "config.json")
+    if top is not None:
+        return top
+    return _eos_ids_from_json(model_dir / "config.json", text_config=True)
 
 
 def resolve_rope_theta(config: Any, default: float | None = None) -> float | None:

@@ -314,3 +314,65 @@ def test_staged_bundle_dir_restores_a_bundle_stranded_by_an_interrupted_swap(tmp
         pass
     assert (out / "metadata.json").read_text() == "old"
     assert [p.name for p in tmp_path.iterdir()] == ["bundle"]
+
+
+def _write_hf_dir(path: Path, generation: object | None, config: dict | None) -> str:
+    """A fake local model directory with optional generation_config.json and config.json."""
+    path.mkdir(parents=True, exist_ok=True)
+    if generation is not None:
+        (path / "generation_config.json").write_text(json.dumps(generation))
+    if config is not None:
+        (path / "config.json").write_text(json.dumps(config))
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    ("generation", "config", "expected"),
+    [
+        ({"eos_token_id": [200012, 199999, 200002, 200012]}, None, [199999, 200002, 200012]),
+        ({"eos_token_id": 2}, {"eos_token_id": 9}, [2]),
+        (None, {"eos_token_id": 151645}, [151645]),
+        (None, {"text_config": {"eos_token_id": [7, 3]}}, [3, 7]),
+        ({"bos_token_id": 1}, {"eos_token_id": 4}, [4]),
+        (None, {"vocab_size": 8}, None),
+    ],
+)
+def test_generation_eos_token_ids_order_and_normalization(
+    tmp_path: Path, generation: object, config: dict, expected: list[int] | None
+) -> None:
+    """generation_config, then config.json top-level, then text_config; sorted and deduplicated."""
+    from coreai_models._hf import generation_eos_token_ids
+
+    model_dir = _write_hf_dir(tmp_path / "m", generation, config)
+    assert generation_eos_token_ids(model_dir) == expected
+
+
+def test_generation_eos_token_ids_missing_directory_is_none(tmp_path: Path) -> None:
+    from coreai_models._hf import generation_eos_token_ids
+
+    assert generation_eos_token_ids(str(tmp_path / "absent")) is None
+
+
+def test_llm_writer_stamps_generation_eos_token_ids(tmp_path: Path) -> None:
+    """The language block carries the generation-config stop set; the model value wins over it."""
+    model_dir = _write_hf_dir(tmp_path / "hf", {"eos_token_id": [199999, 200012]}, None)
+    cfg = SimpleNamespace(vocab_size=256, max_position_embeddings=4096)
+    out = tmp_path / "bundle"
+    out.mkdir()
+    _write_metadata(out, model_dir, cfg, "4bit", "model")
+    assert json.loads((out / "metadata.json").read_text())["language"]["eos_token_ids"] == [
+        199999,
+        200012,
+    ]
+
+    _write_metadata(out, model_dir, cfg, "4bit", "model", extra_language={"eos_token_ids": [5]})
+    assert json.loads((out / "metadata.json").read_text())["language"]["eos_token_ids"] == [5]
+
+
+def test_llm_writer_omits_eos_token_ids_without_a_config(tmp_path: Path) -> None:
+    model_dir = _write_hf_dir(tmp_path / "hf", None, {"vocab_size": 8})
+    cfg = SimpleNamespace(vocab_size=256, max_position_embeddings=4096)
+    out = tmp_path / "bundle"
+    out.mkdir()
+    _write_metadata(out, model_dir, cfg, "4bit", "model")
+    assert "eos_token_ids" not in json.loads((out / "metadata.json").read_text())["language"]

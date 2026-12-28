@@ -145,12 +145,19 @@ public struct LanguageModelBundle: Sendable {
         }
         return try await AutoTokenizer.from(pretrained: language.tokenizer)
     }
-    /// Token IDs beyond `tokenizer`'s main EOS that end generation: those the tokenizer files
-    /// mark as turn-ending (`LanguageConfig.additionalStopTokenIds(from:tokenizer:)`) and those the
-    /// export declares in `eos_token_ids`.
+    /// Token IDs beyond `tokenizer`'s main EOS that end generation.
+    ///
+    /// When the export declares `eos_token_ids` (from the Hugging Face generation config), that set
+    /// is the whole answer and the tokenizer-file heuristic
+    /// (`LanguageConfig.additionalStopTokenIds(from:tokenizer:)`) is skipped. Bundles without it keep
+    /// the heuristic. `Tokenizer.runtimeStopTokens(additional:)` still adds the main EOS and `<|im_end|>`.
     public func additionalStopTokenIds(tokenizer: any Tokenizer) -> Set<Int32> {
+        if !language.eosTokenIds.isEmpty {
+            var declared = Set(language.eosTokenIds)
+            if let eos = tokenizer.eosTokenId { declared.remove(Int32(eos)) }
+            return declared
+        }
         var ids = tokenizerPath.map { LanguageConfig.additionalStopTokenIds(from: $0, tokenizer: tokenizer) } ?? []
-        ids.formUnion(language.eosTokenIds)
         if let eos = tokenizer.eosTokenId { ids.remove(Int32(eos)) }
         return ids
     }

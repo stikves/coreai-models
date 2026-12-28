@@ -38,6 +38,7 @@ from safetensors import safe_open
 from transformers import AutoConfig
 
 from coreai_models._constants import DEFAULT_INCLUDE_DEBUG_INFO
+from coreai_models._hf import generation_eos_token_ids
 from coreai_models.export.bundle import write_tokenizer
 from coreai_models.export.macos import export_to_coreai
 from coreai_models.export.metadata import build_aimodel_metadata
@@ -500,6 +501,15 @@ async def export_text_bundle(
     # ---- 8. metadata.json ----
     # Asset roles match Swift ModelBundle.ComponentKey: `main` (decoder),
     # `embedding` (embed.aimodel), `vision` (added by export_vision_encoder).
+    language: dict[str, object] = {
+        "tokenizer": spec.hf_model_id,
+        "vocab_size": vocab_size,
+        "max_context_length": max_ctx,
+        "embedded_tokenizer": True,
+        "function_map": {"main": ["main"]},
+    }
+    if (eos_ids := generation_eos_token_ids(str(model_dir))) is not None:
+        language["eos_token_ids"] = eos_ids
     metadata = {
         "metadata_version": "0.2",
         "kind": "vlm",
@@ -508,13 +518,7 @@ async def export_text_bundle(
             "main": f"{output_name}.aimodel",
             "embedding": embed_rel,
         },
-        "language": {
-            "tokenizer": spec.hf_model_id,
-            "vocab_size": vocab_size,
-            "max_context_length": max_ctx,
-            "embedded_tokenizer": True,
-            "function_map": {"main": ["main"]},
-        },
+        "language": language,
         # Top-level `vision` block consumed by Swift VisionConfig (snake_case keys).
         "vision": {
             "image_size": spec.image_size,
