@@ -208,6 +208,21 @@ struct LLMServer: AsyncParsableCommand {
         }
     }
 
+    /// Loads the engine and the tokenizer at the same time, then warms the engine. Warm-up uses query
+    /// length 0, llm-runner's default: it covers the prefill graph, so the first request does not pay
+    /// for its compile.
+    static func loadEngineAndTokenizer<Tok: Sendable>(
+        createEngine: @Sendable () async throws -> any InferenceEngine,
+        loadTokenizer: @Sendable () async throws -> Tok,
+        sampling: SamplingConfiguration
+    ) async throws -> (engine: any InferenceEngine, tokenizer: Tok) {
+        async let tokenizerResult = loadTokenizer()
+        let engine = try await createEngine()
+        let tokenizer = try await tokenizerResult
+        try await engine.warmup(queryLength: 0, sampling: sampling)
+        return (engine, tokenizer)
+    }
+
     func run() async throws {
         CLILogger.level = verbose ? 1 : 0
 
@@ -256,23 +271,22 @@ struct LLMServer: AsyncParsableCommand {
         let modelLoadSpan = InstrumentsProfiler.beginModelLoad(name: bundle.name)
 
         let engineConfig = ModelConfig(bundle: bundle)
-        // A vision-language bundle builds an engine that also takes images.
-        let engine = try await EngineFactory.createEngine(bundle: bundle, options: engineOptions)
-        if let warning = prefixCache.ignoredWarning(cacheEnabled: engine.prefixCacheEnabled) { print(warning) }
-
-        let tokenizer = try await bundle.loadTokenizer()
-
-        // Additional stop token IDs: from the tokenizer files, the bundle's eos_token_ids, and, for
-        // agentic models, <|eot|>. Shared with llm-runner so both tools stop on the same tokens.
-        let additionalEosTokenIds = RunnerPrompting.additionalStopTokenIds(bundle: bundle, tokenizer: tokenizer)
-
         let samplingConfig = SamplingConfiguration(
             temperature: temperature,
             topK: topK,
             topP: topP,
             minP: minP
         )
-        try await engine.warmup(queryLength: 1, sampling: samplingConfig)
+        // A vision-language bundle builds an engine that also takes images.
+        let (engine, tokenizer) = try await Self.loadEngineAndTokenizer(
+            createEngine: { try await EngineFactory.createEngine(bundle: bundle, options: engineOptions) },
+            loadTokenizer: { try await bundle.loadTokenizer() },
+            sampling: samplingConfig)
+        if let warning = prefixCache.ignoredWarning(cacheEnabled: engine.prefixCacheEnabled) { print(warning) }
+
+        // Additional stop token IDs: from the tokenizer files, the bundle's eos_token_ids, and, for
+        // agentic models, <|eot|>. Shared with llm-runner so both tools stop on the same tokens.
+        let additionalEosTokenIds = RunnerPrompting.additionalStopTokenIds(bundle: bundle, tokenizer: tokenizer)
 
         modelLoadSpan.end()
         await Task.yield()

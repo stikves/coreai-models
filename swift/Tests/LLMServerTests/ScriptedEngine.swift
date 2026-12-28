@@ -32,6 +32,12 @@ final class ScriptedEngine: InferenceEngine, @unchecked Sendable {
 
     let config = Config(maxContextLength: 4096)
     var script: [Int32] = []
+    /// The query length of each warm-up call, in order.
+    var warmupQueryLengths: [Int] = []
+
+    func warmup(queryLength: Int, sampling: SamplingConfiguration?) async throws {
+        warmupQueryLengths.append(queryLength)
+    }
 
     func generate(
         with input: [TokenId], samplingConfiguration: SamplingConfiguration, inferenceOptions: InferenceOptions

@@ -170,7 +170,8 @@ final class ModelResources: ResourceManaging {
             return try await runner.makeInferenceEngine()
         }
 
-        try await engine.warmup(queryLength: 1, sampling: nil)
+        // Query length 0 is the engine default: it warms the prefill graph too (llm-server, llm-runner).
+        try await engine.warmup(queryLength: 0, sampling: nil)
         return engine
     }
 }
